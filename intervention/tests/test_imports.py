@@ -1,0 +1,19 @@
+"""Every interface and contract imports cleanly."""
+
+
+def test_imports():
+    from intervention.bus import Bus
+    from intervention.contracts import Message, Mode
+    from intervention.harness import HarnessAdapter
+    from intervention.panel import ControlPanel
+    from intervention.recorder import EpisodeWriter
+    from intervention.resume import ResumePolicy
+    from intervention.robot import RobotAdapter
+    from intervention.switch import Switch
+    from intervention.teleop import GamepadSource, TeleopDevice
+    import intervention.run  # noqa: F401
+
+    assert Mode.AUTO == "AUTO"
+    assert Message(channel="c", type="T", seq=0, t=0.0, source="s").version == 1
+    assert all(c is not None for c in (Bus, HarnessAdapter, ControlPanel, EpisodeWriter,
+               ResumePolicy, RobotAdapter, Switch, GamepadSource, TeleopDevice))
