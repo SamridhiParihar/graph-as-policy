@@ -1,11 +1,12 @@
-"""Run a GaP graph on chosen sim layouts, with optional pause / resume.
+"""Run a GaP graph on chosen sim layouts, with optional pause / human takeover.
 
     uv run --frozen python -m intervention.run <graph> <suite/task> <out_prefix> --seed 1 2
 
 Seed N -> layout (N-1) % 50. Each seed writes <out_prefix>_seed<N>/ (trace,
 run_video.mp4, pauses.json) and one line in <out_prefix>_summary.txt.
-Keys while running: p = pause, r = resume. ``--view web`` shows the robot's
-cameras on a small web page. ``--no-takeover`` runs plain GaP.
+Keys while running: p = pause, t = take over, h = hand back, r = resume.
+``--view web`` shows the robot's cameras on a small web page. ``--teleop web``
+does that too, and lets you drive the arm there. ``--no-takeover`` runs plain GaP.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
 from intervention.robot import HoldProbe, LiberoRobotAdapter
 from intervention.switch import SimpleSwitch
+from intervention.teleop import WebTeleop
 from intervention.view import WebView
 
 
@@ -36,12 +38,14 @@ class Takeover:
         self.probe = HoldProbe(robot)
         self.switch.attach_robot(self.probe)
         connector.env = robot                       # the harness now moves through the gate
-        self.harness = GaPAdapter(self.bus)
+        self.harness = GaPAdapter(self.bus, self.switch)
         self.view: WebView | None = None
-        if args.view == "web":
+        address = ""
+        if args.view == "web" or args.teleop == "web":
+            teleop = WebTeleop(self.bus, self._state) if args.teleop == "web" else None
             try:
-                self.view = WebView(robot, self.bus, port=args.view_port)
-                print(f"live view: {self.view.address}", flush=True)
+                self.view = WebView(robot, self.bus, port=args.view_port, teleop=teleop)
+                address = f"live view: {self.view.address}"
             except OSError as exc:
                 print(f"no live view, port {args.view_port}: {exc}", flush=True)
         self.panels: list[Any] = []
@@ -49,9 +53,21 @@ class Takeover:
             self.panels.append(ScriptedPanel(self.bus, self.switch, args.pause_at_node, args.pause_for))
         if args.panel == "terminal":
             try:
-                self.panels.append(TerminalPanel(self.bus))
+                panel = TerminalPanel(self.bus)
+                self.panels.append(panel)
+                if address:                         # also when the output goes to a log file
+                    panel.tell(address)
+                    address = ""
             except OSError as exc:
                 print(f"no terminal for the panel ({exc}); running without keys", flush=True)
+
+        if address:
+            print(address, flush=True)
+
+    def _state(self) -> dict[str, Any]:
+        """What the web page needs to know about the takeover."""
+        return {"mode": self.switch.mode.value, "driven": self.switch.driven, "ready": self.switch.ready,
+                "gripper": self.probe.get_state()["gripper_fraction"]}
 
     def interrupt(self, signum: int, frame: Any) -> None:
         # Ctrl+C while paused: free waiting harness threads first, or the exit
@@ -108,14 +124,17 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
         (trace_dir / "pauses.json").write_text(json.dumps(pauses, indent=2))
         for p in pauses:
             drift = "?" if p["max_drift_rad"] is None else f"{p['max_drift_rad']:.5f}"
-            line += f"\n  pause at sim step {p['sim_step']}: {p['ticks']} hold ticks, max joint drift {drift} rad"
+            what = "held after driving" if p["after_driving"] else "pause"
+            line += f"\n  {what} at sim step {p['sim_step']}: {p['ticks']} hold ticks, max joint drift {drift} rad"
+        if takeover.probe.drive_ticks:
+            line += f"\n  driven by hand: {takeover.probe.drive_ticks} ticks"
         if not pauses:
             line += "\n  no pause"
     return line
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Run a GaP graph with optional pause / resume.")
+    ap = argparse.ArgumentParser(description="Run a GaP graph with optional pause / human takeover.")
     ap.add_argument("graph", help="graph folder (holds workflow.json)")
     ap.add_argument("task", help="suite/task_id, e.g. libero_90/35")
     ap.add_argument("out_prefix", help="output path prefix")
@@ -124,6 +143,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--panel", choices=["terminal", "none"], default="terminal")
     ap.add_argument("--view", choices=["none", "web"], default="none",
                     help="show the robot's cameras live on a web page")
+    ap.add_argument("--teleop", choices=["none", "web"], default="none",
+                    help="web: drive the arm with the keyboard on the live-view page")
     ap.add_argument("--view-port", type=int, default=8009, metavar="PORT")
     ap.add_argument("--bus", default="inproc", help="how the parts talk")
     ap.add_argument("--pause-at-node", metavar="TEXT",
@@ -131,8 +152,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",
                     help="seconds to hold with --pause-at-node")
     args = ap.parse_args(argv)
-    if args.no_takeover and args.view != "none":
-        ap.error("--view does not work with --no-takeover")
+    if args.no_takeover and (args.view != "none" or args.teleop != "none"):
+        ap.error("--view and --teleop do not work with --no-takeover")
     return args
 
 

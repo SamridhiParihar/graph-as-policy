@@ -666,6 +666,18 @@ class WorkflowExecutor:
         if node.type == "noop":
             return {}
 
+        while True:
+            try:
+                return self._execute_node(full_id, node, scope, scope_name)
+            except BaseException as exc:
+                if self.intervention is None or not self._wants_restart(full_id, exc):
+                    raise
+                logger.info("[%s] restarting after a human takeover", full_id)
+
+    def _execute_node(
+        self, full_id: str, node: NodeDef, scope: _ScopeState, scope_name: str,
+    ) -> Any:
+        """Run one tool / script node once."""
         self.trace.start_node(full_id)
         if self.intervention is not None:
             self._report_node("node_started", full_id)
@@ -732,6 +744,15 @@ class WorkflowExecutor:
             getattr(self.intervention, event)(*args)
         except Exception:
             logger.exception("intervention.%s raised; execution continues", event)
+
+    def _wants_restart(self, full_id: str, exc: BaseException) -> bool:
+        """Ask the intervention adapter if this node must run again from its beginning."""
+        ask = getattr(self.intervention, "wants_restart", None)
+        try:
+            return ask is not None and bool(ask(full_id, exc))
+        except Exception:
+            logger.exception("intervention.wants_restart raised; not restarting")
+            return False
 
     def _lookup_bundle_for_scope(self, scope_name: str) -> str:
         """Map a scope name back to the owning subgraph's `skill` field."""

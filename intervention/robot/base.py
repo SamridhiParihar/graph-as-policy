@@ -11,6 +11,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
+from intervention.contracts.move import Move
+
 
 class RobotAdapter(ABC):
     # True = hold ticks must run in the harness thread that is waiting at the
@@ -40,5 +42,6 @@ class RobotAdapter(ABC):
         counters back after each hold/teleop tick."""
 
     @abstractmethod
-    def apply_teleop(self, move: dict[str, Any]) -> None:
-        """Apply one human Move (HUMAN mode only)."""
+    def apply_teleop(self, move: Move) -> bool | None:
+        """One tick of human driving (HUMAN mode only). False = skipped, like `hold`.
+        The next `hold` must keep the arm where the driving left it."""

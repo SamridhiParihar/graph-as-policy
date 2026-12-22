@@ -1,4 +1,7 @@
-"""WebView: a small view-only web page with the robot's cameras side by side.
+"""WebView: a small web page with the robot's cameras side by side.
+
+View-only, unless it is given a ``WebTeleop``: then the page also has the
+takeover buttons and drives the arm with the keyboard.
 
 The open page asks for the next picture, gets it, then asks again. So nothing
 is encoded while nobody watches, and the page recovers by itself after a
@@ -7,6 +10,7 @@ use an SSH tunnel:  ``ssh -N -L 8009:localhost:8009 <server>``
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,13 +21,16 @@ import cv2
 import numpy as np
 
 from intervention.bus.base import Bus
-from intervention.contracts.channels import MODE, NODE_STARTED, STATUS
+from intervention.contracts.channels import MODE, NODE_RESTARTED, NODE_STARTED, STATUS
 from intervention.contracts.messages import Message
 from intervention.robot.base import RobotAdapter
+from intervention.teleop.web import WebTeleop
 from intervention.view.base import LiveView
 
 WAIT_S = 1.0          # how long one request waits for a new picture
 CHECK_S = 0.01        # how often it looks
+DRIVE_FPS = 20.0      # pictures per second at most while the human drives
+MAX_BODY = 2000       # bytes in one request of the page
 
 PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Robot live view</title>
@@ -33,9 +40,28 @@ body{margin:0;padding:12px;background:#111;color:#eee;font:16px system-ui,sans-s
 #mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}
 #node,#age{margin-left:12px}#age{color:#aaa}
 img{display:block;width:100%;margin-top:12px}
+#panel{margin-top:12px}#panel[hidden]{display:none}
+button{font:inherit;padding:8px 16px;margin:0 8px 8px 0;border:0;border-radius:6px;background:#333;color:#eee;cursor:pointer}
+button:hover{background:#444}button:disabled{opacity:.35;cursor:default}
+#say{min-height:1.5em;font-weight:700}#say.bad{color:#f87171}
+kbd{background:#333;border-radius:4px;padding:1px 7px;font:inherit}kbd.on{background:#1d4ed8}
+#keys span{display:inline-block;margin:4px 20px 4px 0}
 </style>
 <span id="mode">-</span><span id="node"></span><span id="age">connecting...</span>
 <img id="pic" alt="">
+<div id="panel" hidden>
+<button data-do="PAUSE">Pause (P)</button><button data-do="TAKEOVER">Take over (T)</button>
+<button data-do="HANDBACK">Hand back (H)</button><button data-do="RESUME">Resume (R)</button>
+<div id="say"></div>
+<div id="keys">
+<span><kbd data-key="KeyW">W</kbd> <kbd data-key="KeyS">S</kbd> away / towards you</span>
+<span><kbd data-key="KeyA">A</kbd> <kbd data-key="KeyD">D</kbd> left / right</span>
+<span><kbd data-key="KeyQ">Q</kbd> <kbd data-key="KeyE">E</kbd> up / down</span>
+<span><kbd data-key="KeyJ">J</kbd> <kbd data-key="KeyL">L</kbd> turn the hand</span>
+<span><kbd data-key="Shift">Shift</kbd> faster</span>
+<span><kbd data-key="Space">Space</kbd> gripper: <b id="grip">-</b></span>
+</div>Directions are as you see them in the left picture. Let go of the keys and the arm stops.
+</div>
 <script>
 const $ = id => document.getElementById(id);
 let seen = 0, last = 0, online = false, url = null;
@@ -67,13 +93,97 @@ setInterval(() => {
     : !last ? "waiting for the first picture" : s < 2 ? "live" : "no new picture for " + s + " s (arm not moving)";
 }, 250);
 loop();
+
+// ---- driving (only if the address holds the secret key) ----
+const secret = new URLSearchParams(location.search).get("key");
+const DIRS = {KeyW: ["away", 1], KeyS: ["away", -1], KeyD: ["right", 1], KeyA: ["right", -1],
+              KeyQ: ["up", 1], KeyE: ["up", -1], KeyJ: ["turn", 1], KeyL: ["turn", -1]};
+const DO = {KeyP: "PAUSE", KeyT: "TAKEOVER", KeyH: "HANDBACK", KeyR: "RESUME"};
+const CAN = {AUTO: ["PAUSE", "TAKEOVER"], PAUSED: ["TAKEOVER", "HANDBACK", "RESUME"], HUMAN: ["PAUSE", "HANDBACK"]};
+const held = new Set();
+let fast = false, state = {}, grip = null, wasHeld = false, bad = "";
+async function post(path, body) {
+  const r = await fetch(path, {method: "POST", cache: "no-store", signal: AbortSignal.timeout(path === "move" ? 1000 : 4000),
+    headers: {"X-Key": secret, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (!r.ok) throw new Error(r.status === 403 ? "wrong key in the address: open the address from the terminal" : "error " + r.status);
+  return r.json();
+}
+function show() {
+  const allowed = (CAN[state.mode] || []).filter(c =>
+    state.mode !== "PAUSED" || (c !== "RESUME" || !state.driven) && (c !== "HANDBACK" || state.driven));
+  document.querySelectorAll("[data-do]").forEach(b => b.disabled = !allowed.includes(b.dataset.do));
+  document.querySelectorAll("[data-key]").forEach(k =>
+    k.classList.toggle("on", k.dataset.key === "Shift" ? fast : held.has(k.dataset.key)));
+  $("grip").textContent = state.gripper === undefined ? "-" : state.gripper > 0.5 ? "open" : "closed";
+  const waiting = "waiting for GaP to reach its next move...";
+  $("say").className = bad ? "bad" : "";
+  $("say").textContent = bad || (state.mode === "HUMAN" ? (state.ready ? "You are driving" : waiting)
+    : state.mode === "PAUSED" ? (!state.ready ? waiting : state.driven ? "Paused. Hand back when you are done"
+    : "Paused") : "");
+}
+async function command(name) {
+  held.clear();
+  try { const r = await post("command", {command: name}); state = r; bad = r.ok ? "" : r.why; }
+  catch (e) { bad = e.message; }
+  show();
+}
+async function drive() {
+  for (;;) {
+    const t0 = performance.now(), human = state.mode === "HUMAN", holding = held.size > 0;
+    try {
+      if (human && (holding || wasHeld || grip !== null)) {
+        const move = {drive: holding, gripper: grip};
+        for (const k of held) move[DIRS[k][0]] = (move[DIRS[k][0]] || 0) + DIRS[k][1] * (fast ? 1 : 1 / 2);
+        grip = null; wasHeld = holding;
+        state = await post("move", move);
+      } else {
+        state = await post("state", {});
+        await new Promise(done => setTimeout(done, human ? 0 : 200));
+      }
+      if (bad.startsWith("no connection") || bad.startsWith("wrong")) bad = "";
+    } catch (e) {
+      bad = e.message.startsWith("wrong") || e.message.startsWith("error") ? e.message : "no connection, trying again...";
+      await new Promise(done => setTimeout(done, 300));
+    }
+    show();
+    await new Promise(done => setTimeout(done, Math.max(0, 50 - (performance.now() - t0))));
+  }
+}
+if (secret) {
+  $("panel").hidden = false;
+  const letGo = () => { held.clear(); fast = false; show(); };
+  addEventListener("blur", letGo);
+  document.addEventListener("visibilitychange", () => document.hidden && letGo());
+  addEventListener("keydown", e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return letGo();     // a browser shortcut, not for us
+    fast = e.shiftKey;
+    if (!(e.code in DIRS || e.code in DO || e.code === "Space")) return show();
+    e.preventDefault();
+    if (e.repeat) return;
+    if (e.code in DO) command(DO[e.code]);
+    else if (state.mode !== "HUMAN") return;
+    else if (e.code === "Space") grip = state.gripper > 0.5 ? 0 : 1;
+    else held.add(e.code);
+    show();
+  });
+  addEventListener("keyup", e => {
+    fast = e.shiftKey;
+    held.delete(e.code);
+    if (e.code === "Space") e.preventDefault();
+    show();
+  });
+  document.querySelectorAll("[data-do]").forEach(b => b.onclick = () => { b.blur(); command(b.dataset.do); });
+  drive();
+}
 </script></html>"""
 
 
 class WebView(LiveView):
     def __init__(self, robot: RobotAdapter, bus: Bus | None = None, port: int = 8009,
-                 host: str = "127.0.0.1", max_fps: float = 10.0, quality: int = 80) -> None:
+                 host: str = "127.0.0.1", max_fps: float = 10.0, quality: int = 80,
+                 teleop: WebTeleop | None = None) -> None:
         self._robot = robot
+        self.teleop = teleop
         self._period = 1.0 / max_fps
         self._quality = quality
         self._lock = threading.Lock()
@@ -95,7 +205,8 @@ class WebView(LiveView):
     @property
     def address(self) -> str:
         host = "localhost" if self._host == "127.0.0.1" else self._host
-        return f"http://{host}:{self._server.server_address[1]}"
+        address = f"http://{host}:{self._server.server_address[1]}"
+        return address if self.teleop is None else f"{address}/?key={self.teleop.key}"
 
     def close(self) -> None:
         if self.closed:
@@ -124,7 +235,8 @@ class WebView(LiveView):
         if not images:
             return False
         now = time.monotonic()
-        if images is self._images or now - self._encoded_at < self._period:
+        period = min(self._period, 1.0 / DRIVE_FPS) if self.mode == "HUMAN" else self._period
+        if images is self._images or now - self._encoded_at < period:
             return self.seq > 0                               # same object = no new picture
         self._jpeg = _to_jpeg(images, self._quality)
         self._images = images
@@ -135,7 +247,7 @@ class WebView(LiveView):
     def _on_status(self, msg: Message) -> None:
         if msg.type == MODE:
             self.mode = msg.data["mode"]
-        elif msg.type == NODE_STARTED:
+        elif msg.type in (NODE_STARTED, NODE_RESTARTED):
             self.node = msg.data["node_id"]
 
 
@@ -189,6 +301,38 @@ class _Handler(BaseHTTPRequestHandler):
                 self._answer(200, new[1], "image/jpeg", {**info, "X-Seq": str(new[0])})
         else:
             self._answer(404)
+
+    def do_POST(self) -> None:
+        """A button or key of the page. Needs the secret key."""
+        teleop = self.server.view.teleop
+        size = self.headers.get("Content-Length", "")
+        if not size.isdecimal() or int(size) > MAX_BODY:
+            self.close_connection = True                      # the body stays unread
+            self._answer(400)
+            return
+        body = self.rfile.read(int(size))
+        if self.server.view.closed or teleop is None:
+            self.close_connection = True
+            self._answer(503 if teleop is not None else 404)
+            return
+        if not teleop.allowed(self.headers.get("X-Key")):
+            self._answer(403)
+            return
+        try:
+            data = json.loads(body)
+            if self.path == "/move":
+                reply = teleop.move(data)
+            elif self.path == "/command":
+                reply = teleop.command(data["command"])
+            elif self.path == "/state":
+                reply = teleop.state()
+            else:
+                self._answer(404)
+                return
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self._answer(400)
+            return
+        self._answer(200, json.dumps(reply).encode(), "application/json")
 
     def _answer(self, code: int, body: bytes = b"", kind: str = "text/plain",
                 headers: dict[str, str] | None = None) -> None:

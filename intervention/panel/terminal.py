@@ -1,4 +1,4 @@
-"""TerminalPanel: p = pause, r = resume, plus one status line.
+"""TerminalPanel: p = pause, t = take over, h = hand back, r = resume, plus one status line.
 
 Talks to the terminal directly (/dev/tty), so it keeps working when the
 program's own output is redirected to a log file:
@@ -15,12 +15,13 @@ from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import (
-    CONTROL, MODE, NODE_FINISHED, NODE_STARTED, PAUSE, RESUME, STATUS,
+    CONTROL, HANDBACK, MODE, NODE_FINISHED, NODE_RESTARTED, NODE_STARTED, PAUSE, RESUME, STATUS,
+    TAKEOVER,
 )
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.panel.base import ControlPanel
 
-KEYS = {"p": PAUSE, "r": RESUME}
+KEYS = {"p": PAUSE, "t": TAKEOVER, "h": HANDBACK, "r": RESUME}
 
 
 class TerminalPanel(ControlPanel):
@@ -34,7 +35,7 @@ class TerminalPanel(ControlPanel):
         self._saved = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)             # keys arrive without Enter; Ctrl+C still works
         self._stop = threading.Event()
-        self._write("keys: p = pause | r = resume | Ctrl+C = stop the run\r\n")
+        self._write("keys: p = pause | t = take over | h = hand back | r = resume | Ctrl+C = stop the run\r\n")
         self.show({})
         bus.subscribe(STATUS, self._on_status)
         self._thread = threading.Thread(target=self._read_keys, name="panel-keys", daemon=True)
@@ -63,6 +64,12 @@ class TerminalPanel(ControlPanel):
                 width = 120
             self._write("\r\x1b[K" + line.replace("\n", " ")[:width - 2])
 
+    def tell(self, text: str) -> None:
+        """Print a line that stays above the status line."""
+        with self._lock:
+            self._write(f"\r\x1b[K{text}\r\n")
+        self.show({})
+
     def close(self) -> None:
         if self._stop.is_set():
             return
@@ -84,7 +91,9 @@ class TerminalPanel(ControlPanel):
             self.show({"mode": msg.data["mode"]})
         elif msg.type == NODE_STARTED:
             self.show({"node": msg.data["node_id"]})
-        elif msg.type == NODE_FINISHED and not msg.data["success"]:
+        elif msg.type == NODE_RESTARTED:
+            self.show({"note": f"starting {msg.data['node_id']} again"})
+        elif msg.type == NODE_FINISHED and msg.data["error"]:
             self.show({"failed": f"{msg.data['node_id']}: {msg.data['error']}"})
 
     def _read_keys(self) -> None:

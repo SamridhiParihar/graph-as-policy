@@ -14,5 +14,6 @@ class HarnessAdapter(ABC):
         """Report: a node ended, and why it failed if it did."""
 
     @abstractmethod
-    def restart_requested(self) -> str | None:
-        """After hand-back: node to (re)start from, or None = carry on."""
+    def wants_restart(self, node_id: str, stopped_by: BaseException) -> bool:
+        """`stopped_by` ended this node early. True = run the node again from its
+        beginning, False = let it end as usual."""

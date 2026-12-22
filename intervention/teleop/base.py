@@ -4,11 +4,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
+from intervention.contracts.move import Move
+
 
 class TeleopDevice(ABC):
     @abstractmethod
-    def read_move(self) -> dict[str, Any] | None:
-        """Latest Move: {dpos, drot, gripper, deadman}; None if nothing new."""
+    def read_move(self) -> Move | None:
+        """Latest Move; None if nothing new."""
 
 
 class GamepadSource(ABC):

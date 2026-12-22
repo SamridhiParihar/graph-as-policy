@@ -8,7 +8,7 @@ from typing import Any
 class ControlPanel(ABC):
     @abstractmethod
     def send(self, command: str) -> bool:
-        """PAUSE/TAKEOVER/HANDBACK/RESUME/ABORT; True only if ACKed."""
+        """PAUSE/TAKEOVER/HANDBACK/RESUME; True only if ACKed."""
 
     @abstractmethod
     def show(self, status: dict[str, Any]) -> None:

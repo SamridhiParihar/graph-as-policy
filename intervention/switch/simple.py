@@ -1,24 +1,36 @@
-"""SimpleSwitch: AUTO / PAUSED with active hold.
+"""SimpleSwitch: AUTO / PAUSED with active hold / HUMAN.
 
 - AUTO: harness moves pass straight through (the gate only reads `mode`).
 - PAUSED: the harness waits, before its next move or in the middle of one; the
   Switch sends "hold here" ticks so the arm keeps its pose and grip. They come from
   a background thread, or from the waiting harness thread if the robot asks
   for that (``hold_in_caller_thread``).
-- Commands arrive on the "control" channel (PAUSE, RESUME) and are answered
-  with an ACK; every mode change is announced on the "status" channel.
+- HUMAN: the same ticks carry the human's newest Move. No Move for a moment
+  (key released, connection lost) = hold still.
+- Hand-back after driving: every step begun before it is outdated. Its thread
+  gets ``StepOutdated`` at its next move, so the harness starts the step again.
+- Commands arrive on the "control" channel (PAUSE, RESUME, TAKEOVER, HANDBACK)
+  and are answered with an ACK; every mode change is announced on "status".
 """
 from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 from intervention.bus.base import Bus
-from intervention.contracts.channels import CONTROL, CONTROL_ACK, MODE, PAUSE, RESUME, STATUS
+from intervention.contracts.channels import (
+    CONTROL, CONTROL_ACK, HANDBACK, MODE, MOVE, PAUSE, RESUME, STATUS, TAKEOVER, TELEOP,
+)
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.contracts.modes import Mode
+from intervention.contracts.move import Move
+from intervention.contracts.restart import StepOutdated
 from intervention.robot.base import RobotAdapter
 from intervention.switch.base import Switch
+
+MOVE_FRESH_S = 0.3            # a Move older than this no longer drives the arm
+TICKING = (Mode.PAUSED, Mode.HUMAN)
 
 
 class SimpleSwitch(Switch):
@@ -34,12 +46,21 @@ class SimpleSwitch(Switch):
         self.hold_ticks = 0
         self._caller_hold = threading.Lock()   # only one waiting thread sends ticks
         self._hold_error: str | None = None
+        self.drive_ticks = 0
+        self.driven = False                    # the human changed something since AUTO
+        self._move, self._move_at = Move(), 0.0
+        self._gripper: float | None = None     # asked for, not done yet
+        self._driving = False                  # a tick is using the human's Move
+        self._ticked_at = 0.0
+        self._handbacks = 0
+        self._step = threading.local()         # .began = hand-backs so far when the step began
         self._bus = bus
         self._mk = MessageMaker("switch")
         self._hold_thread = threading.Thread(target=self._hold_loop, name="switch-hold", daemon=True)
         self._hold_thread.start()
         if bus is not None:
             bus.subscribe(CONTROL, self._on_control)
+            bus.subscribe(TELEOP, self._on_teleop)
 
     # ---- Switch interface ------------------------------------------------
     @property
@@ -51,11 +72,11 @@ class SimpleSwitch(Switch):
             self._auto.wait()
             return
         while not self._auto.is_set():
-            if self._mode is Mode.PAUSED and owns_robot:
-                self._hold_tick()              # nobody else can reach the robot now
-            elif self._mode is Mode.PAUSED and self._caller_hold.acquire(blocking=False):
+            if self._mode in TICKING and owns_robot:
+                self._tick()                   # nobody else can reach the robot now
+            elif self._mode in TICKING and self._caller_hold.acquire(blocking=False):
                 try:
-                    self._hold_tick()
+                    self._tick()
                 finally:
                     self._caller_hold.release()
             else:
@@ -65,8 +86,11 @@ class SimpleSwitch(Switch):
         mode = Mode(mode)
         with self._cv:
             old = self._mode
+            if old is not mode and Mode.HUMAN in (old, mode):
+                self._move, self._gripper = Move(), None     # nothing left over from before
             self._mode = mode
             if mode is Mode.AUTO:
+                self.driven = False
                 self._auto.set()
             else:
                 self._auto.clear()
@@ -75,10 +99,28 @@ class SimpleSwitch(Switch):
             self._bus.publish(STATUS, self._mk.make(STATUS, MODE,
                               {"mode": mode.value, "prev": old.value, "reason": reason}))
 
+    def begin_step(self) -> None:
+        self._step.began = self._handbacks
+
+    def end_step(self) -> None:
+        self._step.began = None
+
+    def check_step(self) -> None:
+        began = getattr(self._step, "began", None)
+        if began is not None and began != self._handbacks:
+            self.end_step()            # raise once: clean-up code may still move the robot
+            raise StepOutdated("a human drove the robot")
+
     # ---- extras ------------------------------------------------------------
     def attach_robot(self, robot: RobotAdapter) -> None:
         """Give the Switch the robot it must hold while PAUSED."""
         self._robot = robot
+
+    @property
+    def ready(self) -> bool:
+        """The arm is being held or driven right now. False just after a pause or
+        take-over: the harness is still thinking and has not reached a move."""
+        return self._mode in TICKING and time.monotonic() - self._ticked_at < 0.5
 
     def close(self) -> None:
         with self._cv:
@@ -90,53 +132,102 @@ class SimpleSwitch(Switch):
 
     # ---- internals ---------------------------------------------------------
     def _on_control(self, msg: Message) -> None:
-        ok, info = True, ""
-        if msg.type == PAUSE:
-            if self._mode in (Mode.AUTO, Mode.PAUSED):
-                self.set_mode(Mode.PAUSED, reason=msg.data.get("reason", "panel"))
-            else:
-                ok, info = False, f"cannot pause from {self._mode.value}"
-        elif msg.type == RESUME:
-            if self._mode in (Mode.PAUSED, Mode.AUTO):
-                self.set_mode(Mode.AUTO, reason=msg.data.get("reason", "panel"))
-            else:
-                ok, info = False, f"cannot resume from {self._mode.value}"
-        else:
-            ok, info = False, f"unknown command {msg.type}"
+        info = self._command(msg.type, msg.data.get("reason", "panel"))
         if self._bus is not None:
-            self._bus.publish(CONTROL_ACK, self._mk.ack(msg, ok=ok, info=info))
+            self._bus.publish(CONTROL_ACK, self._mk.ack(msg, ok=not info, info=info))
+
+    def _command(self, command: str, reason: str) -> str:
+        """Do a command. Returns why not, or "" if done."""
+        mode = self._mode
+        if command == PAUSE:                       # from HUMAN too: take the hands off
+            self.set_mode(Mode.PAUSED, reason)
+        elif command == TAKEOVER:
+            self.set_mode(Mode.HUMAN, reason)
+        elif command == RESUME:
+            if mode is Mode.HUMAN or self.driven:
+                return "you took over: hand back instead"
+            self.set_mode(Mode.AUTO, reason)
+        elif command == HANDBACK:
+            if mode is not Mode.HUMAN and not self.driven:
+                return "you have not taken over"
+            with self._cv:
+                # No more ticks can start, and a running one has finished with the
+                # human's Move, before we look at `driven`.
+                self._mode = Mode.PAUSED if mode is Mode.HUMAN else mode
+                self._cv.wait_for(lambda: not self._driving, timeout=2.0)
+                if self.driven:
+                    self._handbacks += 1
+            self.set_mode(Mode.AUTO, reason)
+        else:
+            return f"unknown command {command}"
+        return ""
+
+    def _on_teleop(self, msg: Message) -> None:
+        if msg.type != MOVE:
+            return
+        move = Move.from_dict(msg.data)
+        with self._cv:
+            if self._mode is not Mode.HUMAN:
+                return
+            self._move, self._move_at = move, time.monotonic()
+            if move.gripper is not None:
+                self._gripper = move.gripper
 
     def _holds_in_caller(self) -> bool:
         return (self._robot is not None and self._hold_period > 0
                 and self._robot.hold_in_caller_thread)
 
-    def _hold_tick(self) -> None:
-        """One hold tick, then rest until the next one is due (or mode changes)."""
+    def _tick(self) -> None:
+        """One hold or drive tick, then rest until the next one is due (or mode changes)."""
         t0 = time.perf_counter()
+        mode, move = self._next_move()
         try:
-            if self._robot.hold() is not False:
-                self.hold_ticks += 1
+            if move is None:
+                if self._robot.hold() is not False:
+                    self.hold_ticks += 1
+                    self._ticked_at = time.monotonic()
+            elif self._robot.apply_teleop(move) is not False:
+                self.drive_ticks += 1
+                self.driven = True
+                self._ticked_at = time.monotonic()
+            elif move.gripper is not None:
+                self._gripper = move.gripper       # another thread has the robot: try again
         except Exception as exc:
             if repr(exc) != self._hold_error:      # same error every tick: print once
                 self._hold_error = repr(exc)
-                print(f"[intervention.switch] hold failed: {exc!r}")
+                print(f"[intervention.switch] {'hold' if move is None else 'drive'} failed: {exc!r}")
+        finally:
+            with self._cv:
+                self._driving = False
+                self._cv.notify_all()
         rest = self._hold_period - (time.perf_counter() - t0)
         if rest > 0:
             with self._cv:
-                self._cv.wait_for(self._hold_over, timeout=rest)
+                self._cv.wait_for(lambda: self._mode is not mode or not self._running, timeout=rest)
 
-    def _hold_over(self) -> bool:
-        return self._mode is not Mode.PAUSED or not self._running
+    def _next_move(self) -> tuple[Mode, Move | None]:
+        """What the next tick must do. None = hold still."""
+        with self._cv:
+            mode = self._mode
+            if mode is not Mode.HUMAN:
+                return mode, None
+            fresh = time.monotonic() - self._move_at < MOVE_FRESH_S
+            move = replace(self._move if fresh else Move(), gripper=self._gripper)
+            self._gripper = None
+            if not move.moving and move.gripper is None:
+                return mode, None
+            self._driving = True
+            return mode, move
 
     def _hold_loop(self) -> None:
         while True:
             with self._cv:
-                while self._running and self._mode is not Mode.PAUSED:
+                while self._running and self._mode not in TICKING:
                     self._cv.wait()
                 if not self._running:
                     return
             if self._robot is not None and self._hold_period > 0 and not self._holds_in_caller():
-                self._hold_tick()
+                self._tick()
             else:
                 with self._cv:
-                    self._cv.wait_for(self._hold_over)
+                    self._cv.wait_for(lambda: self._mode not in TICKING or not self._running)
