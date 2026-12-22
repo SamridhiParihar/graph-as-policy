@@ -1,8 +1,10 @@
 """SimpleSwitch: AUTO / PAUSED with active hold.
 
 - AUTO: harness moves pass straight through (the gate only reads `mode`).
-- PAUSED: the harness waits at its next move; a background thread sends
-  "hold here" ticks to the robot so the arm keeps its pose and grip.
+- PAUSED: the harness waits at its next move; the Switch sends "hold here"
+  ticks to the robot so the arm keeps its pose and grip. The ticks come from
+  a background thread, or from the waiting harness thread if the robot asks
+  for that (``hold_in_caller_thread``).
 - Commands arrive on the "control" channel (PAUSE, RESUME) and are answered
   with an ACK; every mode change is announced on the "status" channel.
 """
@@ -30,6 +32,8 @@ class SimpleSwitch(Switch):
         self._hold_period = 1.0 / hold_hz if hold_hz > 0 else 0.0
         self._running = True
         self.hold_ticks = 0
+        self._caller_hold = threading.Lock()   # only one waiting thread sends ticks
+        self._hold_error: str | None = None
         self._bus = bus
         self._mk = MessageMaker("switch")
         self._hold_thread = threading.Thread(target=self._hold_loop, name="switch-hold", daemon=True)
@@ -43,7 +47,17 @@ class SimpleSwitch(Switch):
         return self._mode
 
     def wait_until_auto(self) -> None:
-        self._auto.wait()
+        if not self._holds_in_caller():
+            self._auto.wait()
+            return
+        while not self._auto.is_set():
+            if self._mode is Mode.PAUSED and self._caller_hold.acquire(blocking=False):
+                try:
+                    self._hold_tick()
+                finally:
+                    self._caller_hold.release()
+            else:
+                self._auto.wait(self._hold_period)
 
     def set_mode(self, mode: Mode, reason: str = "") -> None:
         mode = Mode(mode)
@@ -67,8 +81,9 @@ class SimpleSwitch(Switch):
     def close(self) -> None:
         with self._cv:
             self._running = False
+            self._mode = Mode.AUTO  # never leave a harness thread stuck on shutdown
             self._cv.notify_all()
-        self._auto.set()  # never leave a harness thread stuck on shutdown
+        self._auto.set()
         self._hold_thread.join(timeout=1.0)
 
     # ---- internals ---------------------------------------------------------
@@ -89,6 +104,28 @@ class SimpleSwitch(Switch):
         if self._bus is not None:
             self._bus.publish(CONTROL_ACK, self._mk.ack(msg, ok=ok, info=info))
 
+    def _holds_in_caller(self) -> bool:
+        return (self._robot is not None and self._hold_period > 0
+                and self._robot.hold_in_caller_thread)
+
+    def _hold_tick(self) -> None:
+        """One hold tick, then rest until the next one is due (or mode changes)."""
+        t0 = time.perf_counter()
+        try:
+            self._robot.hold()
+            self.hold_ticks += 1
+        except Exception as exc:
+            if repr(exc) != self._hold_error:      # same error every tick: print once
+                self._hold_error = repr(exc)
+                print(f"[intervention.switch] hold failed: {exc!r}")
+        rest = self._hold_period - (time.perf_counter() - t0)
+        if rest > 0:
+            with self._cv:
+                self._cv.wait_for(self._hold_over, timeout=rest)
+
+    def _hold_over(self) -> bool:
+        return self._mode is not Mode.PAUSED or not self._running
+
     def _hold_loop(self) -> None:
         while True:
             with self._cv:
@@ -96,19 +133,8 @@ class SimpleSwitch(Switch):
                     self._cv.wait()
                 if not self._running:
                     return
-            robot = self._robot
-            if robot is not None and self._hold_period > 0:
-                t0 = time.perf_counter()
-                try:
-                    robot.hold()
-                    self.hold_ticks += 1
-                except Exception as exc:
-                    print(f"[intervention.switch] hold failed: {exc!r}")
-                rest = self._hold_period - (time.perf_counter() - t0)
-                if rest > 0:
-                    with self._cv:  # wake early if mode changes
-                        self._cv.wait_for(lambda: self._mode is not Mode.PAUSED or not self._running,
-                                          timeout=rest)
+            if self._robot is not None and self._hold_period > 0 and not self._holds_in_caller():
+                self._hold_tick()
             else:
                 with self._cv:
-                    self._cv.wait_for(lambda: self._mode is not Mode.PAUSED or not self._running)
+                    self._cv.wait_for(self._hold_over)

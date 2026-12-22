@@ -206,6 +206,7 @@ class WorkflowExecutor:
         checkpoints: str = "off",
         world_snapshot_fn: Callable[[], Any] | None = None,
         subgraph_exit_hook: Callable[[SubgraphExitEvent], None] | None = None,
+        intervention: Any | None = None,
         max_node_workers: int = 8,
         node_visit_cap: int | None = None,
     ):
@@ -231,6 +232,11 @@ class WorkflowExecutor:
         # indices are 0-based per sg_name.
         self.subgraph_exit_hook = subgraph_exit_hook
         self._visit_counts: dict[str, int] = {}
+
+        # Intervention adapter: told when each tool/script node starts and
+        # ends (``node_started(id)``, ``node_finished(id, success, error)``).
+        # Default ``None`` = no calls at all.
+        self.intervention = intervention
 
         # Cross-subgraph outputs: {subgraph_name: {output_name: value}}.
         # Most-recent run wins.
@@ -661,6 +667,8 @@ class WorkflowExecutor:
             return {}
 
         self.trace.start_node(full_id)
+        if self.intervention is not None:
+            self._report_node("node_started", full_id)
         success = False
         error_text: str | None = None
         try:
@@ -706,6 +714,8 @@ class WorkflowExecutor:
                 self.trace.record_error(full_id, error_text)
                 if self._first_node_error is None:
                     self._first_node_error = f"{full_id}: {error_text}"
+            if self.intervention is not None:
+                self._report_node("node_finished", full_id, success, error_text)
             # Incremental flush: a crash mid-run (segfault, OOM kill, disk
             # full during video render) previously lost the WHOLE trace —
             # node_data/ was on disk but dag_trace.json never existed, so
@@ -715,6 +725,13 @@ class WorkflowExecutor:
                 self.trace.flush()
             except Exception:
                 logger.debug("incremental trace flush failed", exc_info=True)
+
+    def _report_node(self, event: str, *args: Any) -> None:
+        """Tell the intervention adapter about a node; never break the run."""
+        try:
+            getattr(self.intervention, event)(*args)
+        except Exception:
+            logger.exception("intervention.%s raised; execution continues", event)
 
     def _lookup_bundle_for_scope(self, scope_name: str) -> str:
         """Map a scope name back to the owning subgraph's `skill` field."""

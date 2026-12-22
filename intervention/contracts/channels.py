@@ -16,3 +16,7 @@ RESUME = "RESUME"                         # PAUSED -> AUTO (nobody drove)
 # ---- status: Switch -> anyone (stream) --------------------------------------
 STATUS = "status"
 MODE = "MODE"                             # data: mode, prev, reason
+
+# ---- status: harness adapter -> anyone (stream) -----------------------------
+NODE_STARTED = "NODE_STARTED"             # data: node_id
+NODE_FINISHED = "NODE_FINISHED"           # data: node_id, success, error

@@ -13,6 +13,11 @@ from typing import Any
 
 
 class RobotAdapter(ABC):
+    # True = hold ticks must run in the harness thread that is waiting at the
+    # gate, not in the Switch's own thread. Needed for simulators whose camera
+    # rendering is tied to one thread.
+    hold_in_caller_thread: bool = False
+
     @abstractmethod
     def get_state(self) -> dict[str, Any]:
         """Current joints + gripper (for hold, hand-back, recorder)."""

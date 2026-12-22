@@ -3,7 +3,7 @@ import time
 
 from intervention.bus import InProcBus
 from intervention.contracts import MessageMaker, Mode
-from intervention.robot import GATED_METHODS, LiberoRobotAdapter
+from intervention.robot import GATED_METHODS, HoldProbe, LiberoRobotAdapter, RobotAdapter
 from intervention.contracts.channels import CONTROL, STATUS
 from intervention.switch import SimpleSwitch
 from intervention.tests.fakes import FakeEnv
@@ -65,18 +65,90 @@ def test_move_waits_while_paused_and_continues_on_resume():
     sw.close()
 
 
+def _pause_with_waiting_move(sw, robot):
+    """Pause, then let a "harness" thread arrive at the gate."""
+    sw.set_mode(Mode.PAUSED)
+    t = threading.Thread(target=lambda: robot.step([0]))
+    t.start()
+    return t
+
+
 def test_active_hold_while_paused_and_budget_not_used():
     env, sw, robot = _setup(hold_hz=200)
     robot.step([0])
-    before = (env._sim_step_count, env.handle.env.timestep)
-    sw.set_mode(Mode.PAUSED)
+    counters = lambda: (env._sim_step_count, env._command_count, env.handle.env.timestep)  # noqa: E731
+    before = counters()
+    t = _pause_with_waiting_move(sw, robot)
     assert _wait(lambda: sw.hold_ticks >= 10)                 # arm is actively held
+    with robot._ia_lock:
+        assert counters() == before                            # counters wound back
     sw.set_mode(Mode.AUTO)
+    t.join(1.0)
     n = sw.hold_ticks
     time.sleep(0.1)
-    assert sw.hold_ticks - n <= 1                              # hold stops after resume
-    assert env.calls.count("_step_once") >= 10
-    assert (env._sim_step_count, env.handle.env.timestep) == before   # counters wound back
+    assert sw.hold_ticks == n                                  # hold stops after resume
+    sw.close()
+
+
+def test_hold_runs_in_the_waiting_thread():
+    env, sw, robot = _setup(hold_hz=200)
+    t = _pause_with_waiting_move(sw, robot)
+    assert _wait(lambda: sw.hold_ticks >= 3)
+    assert env.threads["sim_step"] == t.ident
+    sw.set_mode(Mode.AUTO)
+    t.join(1.0)
+    sw.close()
+
+
+def test_hold_runs_in_switch_thread_for_other_robots():
+    class Arm(RobotAdapter):
+        def get_state(self): return {}
+        def hold(self): self.thread = threading.get_ident()
+        def apply_teleop(self, move): pass
+
+    arm = Arm()
+    sw = SimpleSwitch(robot=arm, hold_hz=200)
+    sw.set_mode(Mode.PAUSED)
+    assert _wait(lambda: sw.hold_ticks >= 3)                   # no waiting move needed
+    assert arm.thread == sw._hold_thread.ident
+    sw.close()
+
+
+def test_pause_is_recorded_at_normal_video_speed():
+    env, sw, robot = _setup()
+    env._record_frames = True
+    for _ in range(40):
+        robot.hold()
+    assert env.frames == 10               # 1 frame per 4 ticks, like the rest of the video
+    sw.close()
+
+
+def test_hold_does_not_sink_under_a_load():
+    env, sw, robot = _setup()
+    env.handle.sag = 0.001                # every sim step pulls the joints down a bit
+    q = env.handle.env.sim.data.qpos
+    for _ in range(300):
+        robot.hold()
+    assert abs(q[:7]).max() < 0.002       # not 300 x 0.001
+    assert env._ctrl_mode == "osc"        # controller put back
+
+    q[:7] = 0.5
+    robot.step([0])                       # the harness moved: hold the new pose
+    robot.hold()
+    assert abs(q[:7] - 0.5).max() < 0.002
+    sw.close()
+
+
+def test_probe_reports_drift_per_pause():
+    env, sw, robot = _setup()
+    probe = HoldProbe(robot)
+    env.handle.sag = 0.02
+    probe.hold()
+    probe.hold()
+    robot.step([0])                       # harness moved -> next hold = new pause
+    probe.hold()
+    assert [p["ticks"] for p in probe.pauses] == [2, 1]
+    assert abs(probe.pauses[0]["max_drift_rad"] - 0.02) < 1e-9
     sw.close()
 
 
@@ -128,7 +200,9 @@ def test_pause_resume_commands_get_ack_and_status():
 
 
 def test_close_releases_waiting_harness():
-    env, sw, robot = _setup(hold_hz=0)
-    sw.set_mode(Mode.PAUSED)
+    env, sw, robot = _setup()
+    t = _pause_with_waiting_move(sw, robot)
+    assert _wait(lambda: sw.hold_ticks >= 1)
     sw.close()
-    sw.wait_until_auto()                # must not hang
+    t.join(1.0)
+    assert not t.is_alive() and env.calls[-1] == "step"

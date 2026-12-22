@@ -1,12 +1,136 @@
-"""Runner: GaP run + seeds + optional takeover (replaces run_seeded.py).
+"""Run a GaP graph on chosen sim layouts, with optional pause / resume.
 
-Usage (later): uv run --frozen python -m intervention.run <graph> <suite/task> --seed N
+    uv run --frozen python -m intervention.run <graph> <suite/task> <out_prefix> --seed 1 2
+
+Seed N -> layout (N-1) % 50. Each seed writes <out_prefix>_seed<N>/ (trace,
+run_video.mp4, pauses.json) and one line in <out_prefix>_summary.txt.
+Keys while running: p = pause, r = resume. ``--no-takeover`` runs plain GaP.
 """
 from __future__ import annotations
 
+import argparse
+import json
+import signal
+import threading
+import time
+from pathlib import Path
+from typing import Any
 
-def main() -> None:
-    raise SystemExit("intervention.run: not implemented yet")
+from intervention.bus import make_bus
+from intervention.contracts.modes import Mode
+from intervention.harness import GaPAdapter
+from intervention.panel import ScriptedPanel, TerminalPanel
+from intervention.robot import HoldProbe, LiberoRobotAdapter
+from intervention.switch import SimpleSwitch
+
+
+class Takeover:
+    """All intervention parts for one run, plugged into one connector."""
+
+    def __init__(self, connector: Any, args: argparse.Namespace) -> None:
+        self.bus = make_bus(args.bus)
+        self.switch = SimpleSwitch(self.bus)
+        robot = LiberoRobotAdapter(connector.env, self.switch)
+        self.probe = HoldProbe(robot)
+        self.switch.attach_robot(self.probe)
+        connector.env = robot                       # the harness now moves through the gate
+        self.harness = GaPAdapter(self.bus)
+        self.panels: list[Any] = []
+        if args.pause_at_node:
+            self.panels.append(ScriptedPanel(self.bus, self.switch, args.pause_at_node, args.pause_for))
+        if args.panel == "terminal":
+            try:
+                self.panels.append(TerminalPanel(self.bus))
+            except OSError as exc:
+                print(f"no terminal for the panel ({exc}); running without keys", flush=True)
+
+    def interrupt(self, signum: int, frame: Any) -> None:
+        # Ctrl+C while paused: free waiting harness threads first, or the exit
+        # would wait for them. From a thread, as a signal handler must not take locks.
+        threading.Thread(target=self.switch.set_mode, args=(Mode.AUTO, "Ctrl+C"), daemon=True).start()
+        raise KeyboardInterrupt
+
+    def close(self) -> None:
+        for panel in self.panels:
+            panel.close()
+        self.switch.close()
+        self.bus.close()
+
+
+def run_one(args: argparse.Namespace, seed: int) -> str:
+    import gap.connector
+    from gap.runtime.execute import execute
+
+    trace_dir = Path(f"{args.out_prefix}_seed{seed}")
+    connector = gap.connector.sim("libero", task=args.task, seed=seed, record_video=True)
+    takeover: Takeover | None = None
+    old_handler = signal.getsignal(signal.SIGINT)
+    metric = None
+    t0 = time.time()
+    try:
+        if not args.no_takeover:
+            takeover = Takeover(connector, args)
+            signal.signal(signal.SIGINT, takeover.interrupt)
+        connector.reset()                           # applies the seed, starts the video
+        result = execute(args.graph, connector, trace_dir=trace_dir,
+                         intervention=takeover.harness if takeover else None)
+        try:
+            metric = connector.check_success()
+        except Exception as exc:  # noqa: BLE001
+            print(f"check_success failed: {exc!r}", flush=True)
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+        try:
+            if takeover is not None:
+                takeover.close()
+            connector.save_video(str(trace_dir / "run_video.mp4"))
+        finally:
+            connector.close()
+
+    reward = f"{metric[1]:.1f}" if metric else "?"
+    graph_ok = "graph OK" if result.success else f"graph FAIL ({result.exit_status}: {result.error})"
+    line = (f"seed {seed}: reward {reward} | {graph_ok} | {result.duration_s:.0f} s "
+            f"(wall {time.time() - t0:.0f} s) | {trace_dir}")
+    if takeover is not None:
+        pauses = takeover.probe.pauses
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        (trace_dir / "pauses.json").write_text(json.dumps(pauses, indent=2))
+        for p in pauses:
+            drift = "?" if p["max_drift_rad"] is None else f"{p['max_drift_rad']:.5f}"
+            line += f"\n  pause at sim step {p['sim_step']}: {p['ticks']} hold ticks, max joint drift {drift} rad"
+        if not pauses:
+            line += "\n  no pause"
+    return line
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Run a GaP graph with optional pause / resume.")
+    ap.add_argument("graph", help="graph folder (holds workflow.json)")
+    ap.add_argument("task", help="suite/task_id, e.g. libero_90/35")
+    ap.add_argument("out_prefix", help="output path prefix")
+    ap.add_argument("--seed", type=int, nargs="+", default=[1], help="seed N -> layout (N-1) %% 50")
+    ap.add_argument("--no-takeover", action="store_true", help="plain GaP run, nothing plugged in")
+    ap.add_argument("--panel", choices=["terminal", "none"], default="terminal")
+    ap.add_argument("--bus", default="inproc", help="how the parts talk")
+    ap.add_argument("--pause-at-node", metavar="TEXT",
+                    help="pause by itself when a node whose id contains TEXT starts")
+    ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",
+                    help="seconds to hold with --pause-at-node")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    summary = Path(f"{args.out_prefix}_summary.txt")
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    for seed in args.seed:
+        try:
+            line = run_one(args, seed)
+        except Exception as exc:  # noqa: BLE001 - keep going with the next seed
+            line = f"seed {seed}: CRASHED {type(exc).__name__}: {exc}"
+        print(line, flush=True)
+        with summary.open("a") as f:
+            f.write(line + "\n")
 
 
 if __name__ == "__main__":

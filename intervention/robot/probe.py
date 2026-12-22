@@ -1,0 +1,41 @@
+"""HoldProbe: measures how far the arm moves while it should hold still.
+
+Sits between the Switch and the real RobotAdapter. The drift during a pause
+is the offset the harness meets when it continues, i.e. the possible "jump".
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from intervention.robot.base import RobotAdapter
+
+
+class HoldProbe(RobotAdapter):
+    def __init__(self, robot: RobotAdapter) -> None:
+        self._robot = robot
+        self.hold_in_caller_thread = robot.hold_in_caller_thread
+        self.pauses: list[dict[str, Any]] = []     # one entry per held pose
+        self._start: dict[str, Any] | None = None
+
+    def get_state(self) -> dict[str, Any]:
+        return self._robot.get_state()
+
+    def hold(self) -> None:
+        before = self._robot.get_state()
+        # Hold ticks do not advance sim_step: a new value = the harness moved
+        # since the last hold, so this is a new pause.
+        if self._start is None or before["sim_step"] != self._start["sim_step"]:
+            self._start = before
+            self.pauses.append({"sim_step": before["sim_step"], "ticks": 0, "max_drift_rad": 0.0})
+        self._robot.hold()
+        pause = self.pauses[-1]
+        pause["ticks"] += 1
+        a, b = self._start["joints"], self._robot.get_state()["joints"]
+        if a is None or b is None:
+            pause["max_drift_rad"] = None          # not measurable
+        elif pause["max_drift_rad"] is not None:
+            drift = max(abs(x - y) for x, y in zip(a, b))
+            pause["max_drift_rad"] = max(pause["max_drift_rad"], drift)
+
+    def apply_teleop(self, move: dict[str, Any]) -> None:
+        self._robot.apply_teleop(move)
