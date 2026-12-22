@@ -1,4 +1,8 @@
-"""Bus: how parts talk. Impls: inproc (now), tcp, zmq (later)."""
+"""Bus: how parts talk. Impls: inproc (one program), zmq (many programs).
+
+To work on every Bus, message data must be plain: numbers, text, True / False /
+None, bytes, lists, dicts, numpy arrays. A tuple may arrive as a list.
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod

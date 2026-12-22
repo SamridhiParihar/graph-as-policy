@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from intervention.bus import make_bus
+from intervention.bus import DEFAULT_PORT, KINDS, make_bus
 from intervention.contracts.modes import Mode
 from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
@@ -32,7 +32,7 @@ class Takeover:
     """All intervention parts for one run, plugged into one connector."""
 
     def __init__(self, connector: Any, args: argparse.Namespace) -> None:
-        self.bus = make_bus(args.bus)
+        self.bus = make_bus("zmq", host=True, port=args.bus_port) if args.bus == "zmq" else make_bus(args.bus)
         self.switch = SimpleSwitch(self.bus)
         robot = LiberoRobotAdapter(connector.env, self.switch)
         self.probe = HoldProbe(robot)
@@ -40,12 +40,14 @@ class Takeover:
         connector.env = robot                       # the harness now moves through the gate
         self.harness = GaPAdapter(self.bus, self.switch)
         self.view: WebView | None = None
-        address = ""
+        addresses = []                              # may hold secret keys
+        if args.bus == "zmq":
+            addresses.append(f"bus: ports {self.bus.port} and {self.bus.port + 1}, key {self.bus.key}")
         if args.view == "web" or args.teleop == "web":
             teleop = WebTeleop(self.bus, self._state) if args.teleop == "web" else None
             try:
                 self.view = WebView(robot, self.bus, port=args.view_port, teleop=teleop)
-                address = f"live view: {self.view.address}"
+                addresses.append(f"live view: {self.view.address}")
             except OSError as exc:
                 print(f"no live view, port {args.view_port}: {exc}", flush=True)
         self.panels: list[Any] = []
@@ -55,13 +57,12 @@ class Takeover:
             try:
                 panel = TerminalPanel(self.bus)
                 self.panels.append(panel)
-                if address:                         # also when the output goes to a log file
-                    panel.tell(address)
-                    address = ""
+                while addresses:                    # also when the output goes to a log file
+                    panel.tell(addresses.pop(0))
             except OSError as exc:
                 print(f"no terminal for the panel ({exc}); running without keys", flush=True)
 
-        if address:
+        for address in addresses:
             print(address, flush=True)
 
     def _state(self) -> dict[str, Any]:
@@ -146,7 +147,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--teleop", choices=["none", "web"], default="none",
                     help="web: drive the arm with the keyboard on the live-view page")
     ap.add_argument("--view-port", type=int, default=8009, metavar="PORT")
-    ap.add_argument("--bus", default="inproc", help="how the parts talk")
+    ap.add_argument("--bus", choices=KINDS, default="inproc",
+                    help="how the parts talk; zmq: parts in other programs can join")
+    ap.add_argument("--bus-port", type=int, default=DEFAULT_PORT, metavar="PORT",
+                    help="for --bus zmq: uses this port and the next one")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",
