@@ -26,7 +26,7 @@ class WebTeleop(TeleopDevice):
     """The web server calls `command` and `move` for each request of the page."""
 
     def __init__(self, bus: Bus, state: Callable[[], dict[str, Any]], key: str | None = None) -> None:
-        """state: what the page shows next to the pictures (mode, gripper, ...)."""
+        """state: what the page shows next to the pictures (mode, gripper, ...) and the Switch's clock."""
         self.key = key or secrets.token_urlsafe(12)
         self._bus = bus
         self._mk = MessageMaker("web")
@@ -49,7 +49,7 @@ class WebTeleop(TeleopDevice):
         move = Move.from_dict(data)
         with self._lock:
             self._latest = move
-        self._bus.publish(TELEOP, self._mk.make(TELEOP, MOVE, move.to_dict()))
+        self._bus.publish(TELEOP, self._mk.make(TELEOP, MOVE, {**move.to_dict(), "clock": data.get("clock")}))
         return self._state()
 
     def state(self) -> dict[str, Any]:

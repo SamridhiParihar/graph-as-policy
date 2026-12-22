@@ -132,7 +132,7 @@ async function drive() {
     const t0 = performance.now(), human = state.mode === "HUMAN", holding = held.size > 0;
     try {
       if (human && (holding || wasHeld || grip !== null)) {
-        const move = {drive: holding, gripper: grip};
+        const move = {drive: holding, gripper: grip, clock: state.clock};   // clock: shows how old this is
         for (const k of held) move[DIRS[k][0]] = (move[DIRS[k][0]] || 0) + DIRS[k][1] * (fast ? 1 : 1 / 2);
         grip = null; wasHeld = holding;
         state = await post("move", move);

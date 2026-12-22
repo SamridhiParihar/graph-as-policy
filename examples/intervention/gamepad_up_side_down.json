@@ -1,0 +1,7 @@
+[
+  {"seconds": 1.5, "right": [0, 1]},
+  {"seconds": 0.5},
+  {"seconds": 1.0, "left": [1, 0]},
+  {"seconds": 1.0, "left": [-1, 0]},
+  {"seconds": 0.5}
+]

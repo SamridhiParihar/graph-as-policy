@@ -53,7 +53,8 @@ def rig():
         return bus.request(CONTROL, mk.make(CONTROL, command), 2.0).data
 
     def move(**kw):
-        bus.publish(TELEOP, mk.make(TELEOP, MOVE, Move(**kw).to_dict()))
+        clock = kw.pop("clock", time.monotonic())
+        bus.publish(TELEOP, mk.make(TELEOP, MOVE, {**Move(**kw).to_dict(), "clock": clock}))
 
     yield SimpleNamespace(env=env, bus=bus, switch=switch, robot=robot, probe=probe, send=send, move=move)
     switch.close()
@@ -110,6 +111,25 @@ def test_lost_connection_stops_the_arm(rig):
     stopped, ticks = rig.env.joints, rig.switch.drive_ticks
     time.sleep(0.2)
     assert np.allclose(rig.env.joints, stopped, atol=1e-6) and rig.switch.drive_ticks == ticks
+
+
+def test_old_moves_never_drive(rig):
+    _in_move(rig)
+    start, now = rig.env.joints, time.monotonic()
+    for clock in (now - 1.0, now + 60.0, None, "x", float("nan"), True):
+        rig.move(drive=True, right=1.0, gripper=0.0, clock=clock)
+    time.sleep(0.1)
+    assert np.allclose(rig.env.joints, start, atol=1e-6) and not rig.switch.driven
+    assert rig.switch.dropped_moves == 6
+
+
+def test_a_late_move_does_not_replace_a_newer_one(rig):
+    _in_move(rig)
+    now = time.monotonic()
+    rig.move(clock=now)                                    # let go
+    rig.move(drive=True, right=1.0, clock=now - 0.1)       # sent before that, arrives after it
+    time.sleep(0.1)
+    assert rig.switch.drive_ticks == 0
 
 
 def test_directions_without_the_drive_flag_do_nothing(rig):

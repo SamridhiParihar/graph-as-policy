@@ -17,7 +17,11 @@ HANDBACK = "HANDBACK"                     # HUMAN -> AUTO (the harness starts it
 
 # ---- teleop: device -> Switch (stream: a newer Move replaces the older one) --
 TELEOP = "teleop"
-MOVE = "MOVE"                             # data: see contracts/move.py
+MOVE = "MOVE"                             # data: see contracts/move.py, plus clock: the newest one from STATE
+
+# ---- switch state: Switch -> teleop devices (stream, repeated all the time) --
+SWITCH_STATE = "switch_state"
+STATE = "STATE"                           # data: clock (the Switch's own), mode, driven, ready, gripper
 
 # ---- status: Switch -> anyone (stream) --------------------------------------
 STATUS = "status"

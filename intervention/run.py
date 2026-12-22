@@ -6,7 +6,8 @@ Seed N -> layout (N-1) % 50. Each seed writes <out_prefix>_seed<N>/ (trace,
 run_video.mp4, pauses.json) and one line in <out_prefix>_summary.txt.
 Keys while running: p = pause, t = take over, h = hand back, r = resume.
 ``--view web`` shows the robot's cameras on a small web page. ``--teleop web``
-does that too, and lets you drive the arm there. ``--no-takeover`` runs plain GaP.
+does that too, and lets you drive the arm there. ``--bus zmq`` lets a gamepad on
+another machine join, see ``intervention/remote.py``. ``--no-takeover`` runs plain GaP.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
 from intervention.robot import HoldProbe, LiberoRobotAdapter
 from intervention.switch import SimpleSwitch
+from intervention.switch.simple import MOVE_FRESH_S
 from intervention.teleop import WebTeleop
 from intervention.view import WebView
 
@@ -33,7 +35,7 @@ class Takeover:
 
     def __init__(self, connector: Any, args: argparse.Namespace) -> None:
         self.bus = make_bus("zmq", host=True, port=args.bus_port) if args.bus == "zmq" else make_bus(args.bus)
-        self.switch = SimpleSwitch(self.bus)
+        self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age)
         robot = LiberoRobotAdapter(connector.env, self.switch)
         self.probe = HoldProbe(robot)
         self.switch.attach_robot(self.probe)
@@ -44,7 +46,7 @@ class Takeover:
         if args.bus == "zmq":
             addresses.append(f"bus: ports {self.bus.port} and {self.bus.port + 1}, key {self.bus.key}")
         if args.view == "web" or args.teleop == "web":
-            teleop = WebTeleop(self.bus, self._state) if args.teleop == "web" else None
+            teleop = WebTeleop(self.bus, self.switch.state) if args.teleop == "web" else None
             try:
                 self.view = WebView(robot, self.bus, port=args.view_port, teleop=teleop)
                 addresses.append(f"live view: {self.view.address}")
@@ -64,11 +66,6 @@ class Takeover:
 
         for address in addresses:
             print(address, flush=True)
-
-    def _state(self) -> dict[str, Any]:
-        """What the web page needs to know about the takeover."""
-        return {"mode": self.switch.mode.value, "driven": self.switch.driven, "ready": self.switch.ready,
-                "gripper": self.probe.get_state()["gripper_fraction"]}
 
     def interrupt(self, signum: int, frame: Any) -> None:
         # Ctrl+C while paused: free waiting harness threads first, or the exit
@@ -129,6 +126,11 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             line += f"\n  {what} at sim step {p['sim_step']}: {p['ticks']} hold ticks, max joint drift {drift} rad"
         if takeover.probe.drive_ticks:
             line += f"\n  driven by hand: {takeover.probe.drive_ticks} ticks"
+        ages = sorted(takeover.switch.move_ages)
+        if ages or takeover.switch.dropped_moves:
+            line += f"\n  moves: {len(ages)} taken, {takeover.switch.dropped_moves} dropped as too old"
+        if ages:
+            line += f", age {ages[len(ages) // 2] * 1000:.0f} ms median, {ages[-1] * 1000:.0f} ms oldest taken"
         if not pauses:
             line += "\n  no pause"
     return line
@@ -151,6 +153,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="how the parts talk; zmq: parts in other programs can join")
     ap.add_argument("--bus-port", type=int, default=DEFAULT_PORT, metavar="PORT",
                     help="for --bus zmq: uses this port and the next one")
+    ap.add_argument("--max-move-age", type=float, default=MOVE_FRESH_S, metavar="S",
+                    help="an older Move does not drive the arm, and it stops this long after the connection is lost")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",

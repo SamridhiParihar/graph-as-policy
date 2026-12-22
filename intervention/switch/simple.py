@@ -7,6 +7,9 @@
   for that (``hold_in_caller_thread``).
 - HUMAN: the same ticks carry the human's newest Move. No Move for a moment
   (key released, connection lost) = hold still.
+- Old Moves never drive the arm. The Switch sends out its clock all the time,
+  and each Move brings back the newest clock its device has seen. So the age
+  covers the way there and back, and no two machines need the same time.
 - Hand-back after driving: every step begun before it is outdated. Its thread
   gets ``StepOutdated`` at its next move, so the harness starts the step again.
 - Commands arrive on the "control" channel (PAUSE, RESUME, TAKEOVER, HANDBACK)
@@ -14,13 +17,17 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
+from collections import deque
 from dataclasses import replace
+from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import (
-    CONTROL, CONTROL_ACK, HANDBACK, MODE, MOVE, PAUSE, RESUME, STATUS, TAKEOVER, TELEOP,
+    CONTROL, CONTROL_ACK, HANDBACK, MODE, MOVE, PAUSE, RESUME, STATE, STATUS, SWITCH_STATE,
+    TAKEOVER, TELEOP,
 )
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.contracts.modes import Mode
@@ -30,12 +37,14 @@ from intervention.robot.base import RobotAdapter
 from intervention.switch.base import Switch
 
 MOVE_FRESH_S = 0.3            # a Move older than this no longer drives the arm
+STATE_HUMAN_S = 0.05          # how often the state goes out while the human drives
+STATE_S = 0.25                # ... and otherwise
 TICKING = (Mode.PAUSED, Mode.HUMAN)
 
 
 class SimpleSwitch(Switch):
     def __init__(self, bus: Bus | None = None, robot: RobotAdapter | None = None,
-                 hold_hz: float = 20.0) -> None:
+                 hold_hz: float = 20.0, move_fresh_s: float = MOVE_FRESH_S) -> None:
         self._mode = Mode.AUTO
         self._auto = threading.Event()
         self._auto.set()
@@ -48,7 +57,10 @@ class SimpleSwitch(Switch):
         self._hold_error: str | None = None
         self.drive_ticks = 0
         self.driven = False                    # the human changed something since AUTO
-        self._move, self._move_at = Move(), 0.0
+        self._move, self._move_at = Move(), 0.0     # _move_at: the clock the Move brought back
+        self._move_fresh_s = move_fresh_s
+        self.move_ages: deque[float] = deque(maxlen=20_000)     # seconds, of the Moves taken
+        self.dropped_moves = 0                 # too old, or without a clock
         self._gripper: float | None = None     # asked for, not done yet
         self._driving = False                  # a tick is using the human's Move
         self._ticked_at = 0.0
@@ -61,6 +73,8 @@ class SimpleSwitch(Switch):
         if bus is not None:
             bus.subscribe(CONTROL, self._on_control)
             bus.subscribe(TELEOP, self._on_teleop)
+            self._state_thread = threading.Thread(target=self._state_loop, name="switch-state", daemon=True)
+            self._state_thread.start()
 
     # ---- Switch interface ------------------------------------------------
     @property
@@ -129,8 +143,30 @@ class SimpleSwitch(Switch):
             self._cv.notify_all()
         self._auto.set()
         self._hold_thread.join(timeout=1.0)
+        if self._bus is not None:
+            self._state_thread.join(timeout=1.0)
+
+    def state(self) -> dict[str, Any]:
+        """What a teleop device needs to know, with the clock its next Move must bring back."""
+        gripper = None if self._robot is None else self._robot.get_state().get("gripper_fraction")
+        return {"clock": time.monotonic(), "mode": self._mode.value, "driven": self.driven,
+                "ready": self.ready, "gripper": gripper}
 
     # ---- internals ---------------------------------------------------------
+    def _state_loop(self) -> None:
+        error = None
+        while self._running:
+            mode = self._mode
+            try:
+                self._bus.publish(SWITCH_STATE, self._mk.make(SWITCH_STATE, STATE, self.state()))
+            except Exception as exc:  # noqa: BLE001 - without a state no Move is taken: the arm holds still
+                if repr(exc) != error:
+                    error = repr(exc)
+                    print(f"[intervention.switch] state not sent: {exc!r}", flush=True)
+            with self._cv:
+                self._cv.wait_for(lambda: self._mode is not mode or not self._running,
+                                  timeout=STATE_HUMAN_S if mode is Mode.HUMAN else STATE_S)
+
     def _on_control(self, msg: Message) -> None:
         info = self._command(msg.type, msg.data.get("reason", "panel"))
         if self._bus is not None:
@@ -169,7 +205,15 @@ class SimpleSwitch(Switch):
         with self._cv:
             if self._mode is not Mode.HUMAN:
                 return
-            self._move, self._move_at = move, time.monotonic()
+            clock = msg.data.get("clock")
+            age = time.monotonic() - clock if type(clock) in (int, float) else math.inf
+            if not 0 <= age < self._move_fresh_s:
+                self.dropped_moves += 1
+                return
+            if clock < self._move_at:
+                return                         # overtaken by a newer one
+            self.move_ages.append(age)
+            self._move, self._move_at = move, clock
             if move.gripper is not None:
                 self._gripper = move.gripper
 
@@ -211,7 +255,7 @@ class SimpleSwitch(Switch):
             mode = self._mode
             if mode is not Mode.HUMAN:
                 return mode, None
-            fresh = time.monotonic() - self._move_at < MOVE_FRESH_S
+            fresh = time.monotonic() - self._move_at < self._move_fresh_s
             move = replace(self._move if fresh else Move(), gripper=self._gripper)
             self._gripper = None
             if not move.moving and move.gripper is None:
