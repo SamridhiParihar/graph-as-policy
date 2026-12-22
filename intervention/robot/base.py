@@ -22,9 +22,20 @@ class RobotAdapter(ABC):
     def get_state(self) -> dict[str, Any]:
         """Current joints + gripper (for hold, hand-back, recorder)."""
 
+    def get_images(self) -> dict[str, Any]:
+        """Newest camera pictures, {camera name: RGB array, top row first}.
+
+        Called from other threads during a run: only hand out pictures that
+        already exist, never draw one, never wait. A call also means "someone
+        is watching", so the robot may draw extra pictures in its own thread
+        for a moment. Same dict object as last time = no new picture since.
+        {} = no up-to-date picture. Read-only for the caller."""
+        return {}
+
     @abstractmethod
-    def hold(self) -> None:
+    def hold(self) -> bool | None:
         """One 'stay here' tick: current joints + current gripper.
+        False = skipped, because another thread has the robot right now.
         Must not use up the episode step budget: wind the env's tick
         counters back after each hold/teleop tick."""
 

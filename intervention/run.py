@@ -4,7 +4,8 @@
 
 Seed N -> layout (N-1) % 50. Each seed writes <out_prefix>_seed<N>/ (trace,
 run_video.mp4, pauses.json) and one line in <out_prefix>_summary.txt.
-Keys while running: p = pause, r = resume. ``--no-takeover`` runs plain GaP.
+Keys while running: p = pause, r = resume. ``--view web`` shows the robot's
+cameras on a small web page. ``--no-takeover`` runs plain GaP.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
 from intervention.robot import HoldProbe, LiberoRobotAdapter
 from intervention.switch import SimpleSwitch
+from intervention.view import WebView
 
 
 class Takeover:
@@ -35,6 +37,13 @@ class Takeover:
         self.switch.attach_robot(self.probe)
         connector.env = robot                       # the harness now moves through the gate
         self.harness = GaPAdapter(self.bus)
+        self.view: WebView | None = None
+        if args.view == "web":
+            try:
+                self.view = WebView(robot, self.bus, port=args.view_port)
+                print(f"live view: {self.view.address}", flush=True)
+            except OSError as exc:
+                print(f"no live view, port {args.view_port}: {exc}", flush=True)
         self.panels: list[Any] = []
         if args.pause_at_node:
             self.panels.append(ScriptedPanel(self.bus, self.switch, args.pause_at_node, args.pause_for))
@@ -51,6 +60,8 @@ class Takeover:
         raise KeyboardInterrupt
 
     def close(self) -> None:
+        if self.view is not None:
+            self.view.close()
         for panel in self.panels:
             panel.close()
         self.switch.close()
@@ -111,12 +122,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--seed", type=int, nargs="+", default=[1], help="seed N -> layout (N-1) %% 50")
     ap.add_argument("--no-takeover", action="store_true", help="plain GaP run, nothing plugged in")
     ap.add_argument("--panel", choices=["terminal", "none"], default="terminal")
+    ap.add_argument("--view", choices=["none", "web"], default="none",
+                    help="show the robot's cameras live on a web page")
+    ap.add_argument("--view-port", type=int, default=8009, metavar="PORT")
     ap.add_argument("--bus", default="inproc", help="how the parts talk")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",
                     help="seconds to hold with --pause-at-node")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.no_takeover and args.view != "none":
+        ap.error("--view does not work with --no-takeover")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:

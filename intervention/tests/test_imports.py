@@ -11,6 +11,7 @@ def test_imports():
     from intervention.robot import LiberoRobotAdapter, RobotAdapter  # noqa: F401
     from intervention.switch import SimpleSwitch, Switch  # noqa: F401
     from intervention.teleop import GamepadSource, TeleopDevice
+    from intervention.view import LiveView, WebView  # noqa: F401
     import intervention.run  # noqa: F401
 
     assert Mode.AUTO == "AUTO"

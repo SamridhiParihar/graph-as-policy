@@ -20,14 +20,18 @@ class HoldProbe(RobotAdapter):
     def get_state(self) -> dict[str, Any]:
         return self._robot.get_state()
 
-    def hold(self) -> None:
+    def get_images(self) -> dict[str, Any]:
+        return self._robot.get_images()
+
+    def hold(self) -> bool | None:
         before = self._robot.get_state()
+        if self._robot.hold() is False:
+            return False
         # Hold ticks do not advance sim_step: a new value = the harness moved
         # since the last hold, so this is a new pause.
         if self._start is None or before["sim_step"] != self._start["sim_step"]:
             self._start = before
             self.pauses.append({"sim_step": before["sim_step"], "ticks": 0, "max_drift_rad": 0.0})
-        self._robot.hold()
         pause = self.pauses[-1]
         pause["ticks"] += 1
         a, b = self._start["joints"], self._robot.get_state()["joints"]
@@ -36,6 +40,7 @@ class HoldProbe(RobotAdapter):
         elif pause["max_drift_rad"] is not None:
             drift = max(abs(x - y) for x, y in zip(a, b))
             pause["max_drift_rad"] = max(pause["max_drift_rad"], drift)
+        return True
 
     def apply_teleop(self, move: dict[str, Any]) -> None:
         self._robot.apply_teleop(move)

@@ -1,8 +1,8 @@
 """SimpleSwitch: AUTO / PAUSED with active hold.
 
 - AUTO: harness moves pass straight through (the gate only reads `mode`).
-- PAUSED: the harness waits at its next move; the Switch sends "hold here"
-  ticks to the robot so the arm keeps its pose and grip. The ticks come from
+- PAUSED: the harness waits, before its next move or in the middle of one; the
+  Switch sends "hold here" ticks so the arm keeps its pose and grip. They come from
   a background thread, or from the waiting harness thread if the robot asks
   for that (``hold_in_caller_thread``).
 - Commands arrive on the "control" channel (PAUSE, RESUME) and are answered
@@ -46,12 +46,14 @@ class SimpleSwitch(Switch):
     def mode(self) -> Mode:
         return self._mode
 
-    def wait_until_auto(self) -> None:
+    def wait_until_auto(self, owns_robot: bool = False) -> None:
         if not self._holds_in_caller():
             self._auto.wait()
             return
         while not self._auto.is_set():
-            if self._mode is Mode.PAUSED and self._caller_hold.acquire(blocking=False):
+            if self._mode is Mode.PAUSED and owns_robot:
+                self._hold_tick()              # nobody else can reach the robot now
+            elif self._mode is Mode.PAUSED and self._caller_hold.acquire(blocking=False):
                 try:
                     self._hold_tick()
                 finally:
@@ -112,8 +114,8 @@ class SimpleSwitch(Switch):
         """One hold tick, then rest until the next one is due (or mode changes)."""
         t0 = time.perf_counter()
         try:
-            self._robot.hold()
-            self.hold_ticks += 1
+            if self._robot.hold() is not False:
+                self.hold_ticks += 1
         except Exception as exc:
             if repr(exc) != self._hold_error:      # same error every tick: print once
                 self._hold_error = repr(exc)

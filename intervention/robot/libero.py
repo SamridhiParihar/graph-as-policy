@@ -4,10 +4,14 @@ Plug-in (no GaP change):  ``conn.env = LiberoRobotAdapter(conn.env, switch)``
 
 - The 8 arm-move methods are gated: in AUTO they pass straight through
   (one flag read + one lock); otherwise the caller waits until AUTO.
+- A long move is many raw sim steps. Each one checks for a pause too, so the
+  arm stops in the middle of a move and later finishes the same move.
 - One re-entrant lock around every gated call, shared with the Switch's
   hold ticks -> the harness and the hold loop never step the sim together.
 - Hold ticks run in the waiting harness thread: every sim step renders the
   cameras, and the GPU rendering context belongs to the harness's thread.
+- Live pictures (``get_images``) are taken right after a sim step, also in the
+  harness's thread. While nobody watches, no extra picture is drawn.
 - Every other attribute read/write/delete goes to the wrapped env, and
   ``hasattr`` answers stay the same (a method is only gated if the env has it).
 """
@@ -37,7 +41,20 @@ GATED_METHODS = (
     "reset",
 )
 
-_OWN = ("_ia_env", "_ia_switch", "_ia_lock", "_ia_hold_ticks", "_ia_hold_target")
+_OWN = ("_ia_env", "_ia_switch", "_ia_lock", "_ia_hold_ticks", "_ia_hold_target",
+        "_ia_watched_step", "_ia_images", "_ia_drawn_at", "_ia_watched_until", "_ia_draw_error")
+
+DRAW_EVERY_S = 0.2            # pictures while the harness drives: few, as each one costs it time
+DRAW_EVERY_PAUSED_S = 0.1     # pictures while it waits anyway
+WATCH_S = 2.0                 # someone "watches" for this long after asking for a picture
+
+
+def _pictures_in(obs: dict[str, Any]) -> dict[str, Any]:
+    """The env's own pictures, top row first (it stores them upside down).
+
+    Just after a camera is switched on it can hold an empty float array: not a picture."""
+    return {key.removesuffix("_image"): img[::-1] for key, img in obs.items()
+            if key.endswith("_image") and img.dtype == np.uint8}
 
 
 class LiberoRobotAdapter(RobotAdapter):
@@ -49,6 +66,15 @@ class LiberoRobotAdapter(RobotAdapter):
         object.__setattr__(self, "_ia_lock", threading.RLock())
         object.__setattr__(self, "_ia_hold_ticks", 0)
         object.__setattr__(self, "_ia_hold_target", [None])   # joints to hold; [None] = not chosen yet
+        obs = getattr(env, "_current_obs", None)
+        object.__setattr__(self, "_ia_images", _pictures_in(obs) if isinstance(obs, dict) else {})
+        object.__setattr__(self, "_ia_drawn_at", 0.0)
+        object.__setattr__(self, "_ia_watched_until", 0.0)
+        object.__setattr__(self, "_ia_draw_error", None)
+        handle = getattr(env, "handle", None)
+        if handle is not None:
+            object.__setattr__(self, "_ia_watched_step", self._watch_steps(handle.step))
+            handle.step = self._stop_between_steps(self._ia_watched_step)
         for name in GATED_METHODS:
             fn = getattr(env, name, None)
             if callable(fn):
@@ -70,6 +96,24 @@ class LiberoRobotAdapter(RobotAdapter):
                         return fn(*args, **kwargs)
         return gated
 
+    def _stop_between_steps(self, step):
+        """Wrap the raw sim step so a pause also works in the middle of a move.
+
+        The waiting thread is inside a gated call and keeps the lock, so it
+        sends the hold ticks itself. They use the step without this check."""
+        switch, AUTO = self._ia_switch, Mode.AUTO
+
+        @functools.wraps(step)
+        def stoppable(*args, **kwargs):
+            if switch.mode is not AUTO:
+                t0 = time.perf_counter()
+                switch.wait_until_auto(owns_robot=True)
+                self._ia_hold_target[0] = None     # the move goes on: the next pause picks a new pose
+                # the env times this call as physics: take the waiting out again
+                self._ia_env._sim_physics_wall_s -= time.perf_counter() - t0
+            return step(*args, **kwargs)
+        return stoppable
+
     @property
     def wrapped_env(self) -> Any:
         return self._ia_env
@@ -85,7 +129,48 @@ class LiberoRobotAdapter(RobotAdapter):
             "sim_step": int(getattr(env, "_sim_step_count", 0)),
         }
 
-    def hold(self) -> None:
+    def get_images(self) -> dict[str, Any]:
+        """Pictures of the last sim step, see `_after_step`. No lock needed: a
+        finished dict is swapped in whole and never changed afterwards."""
+        self._ia_watched_until = time.monotonic() + WATCH_S
+        return self._ia_images
+
+    def _watch_steps(self, step):
+        """Wrap the raw sim step, which every move and hold tick ends in, to keep pictures."""
+        @functools.wraps(step)
+        def stepped(*args, **kwargs):
+            result = step(*args, **kwargs)
+            try:
+                self._after_step(result[0])
+            except Exception as exc:  # noqa: BLE001 - pictures must never hurt the run
+                if repr(exc) != self._ia_draw_error:     # same error every step: print once
+                    self._ia_draw_error = repr(exc)
+                    print(f"[intervention.robot] no live picture: {exc!r}", flush=True)
+            return result
+        return stepped
+
+    def _after_step(self, obs: dict[str, Any]) -> None:
+        """Keep the newest pictures. Runs in the harness thread.
+
+        The env switches its cameras off while the arm moves, to save time. Then
+        we draw here, but only while someone watches and only a few per second."""
+        images = _pictures_in(obs)
+        now = time.monotonic()
+        if images:
+            self._ia_images, self._ia_drawn_at = images, now
+        elif now > self._ia_watched_until:
+            self._ia_images = {}                         # nobody watches: do not keep an old picture
+        elif now - self._ia_drawn_at >= (DRAW_EVERY_S if self._ia_switch.mode is Mode.AUTO
+                                         else DRAW_EVERY_PAUSED_S):
+            env = self._ia_env
+            self._ia_images = {
+                name: env.handle.env.sim.render(camera_name=name, width=env._render_width,
+                                                height=env._render_height, depth=False)[::-1]
+                for name in env.camera_names
+            }
+            self._ia_drawn_at = now
+
+    def hold(self) -> bool:
         """One 'stay here' tick: steer back to the joints the pause began with.
 
         A zero action is not enough: the controller then takes the current
@@ -96,7 +181,9 @@ class LiberoRobotAdapter(RobotAdapter):
         counters are left alone and the simulator's is wound back. The env
         picks video frames by its counter, so here we use our own count."""
         env = self._ia_env
-        with self._ia_lock:
+        if not self._ia_lock.acquire(blocking=False):
+            return False                        # another thread is in a move and holds by itself
+        try:
             inner = env.handle.env
             timestep = getattr(inner, "timestep", None)
             mode = env._ctrl_mode
@@ -110,7 +197,7 @@ class LiberoRobotAdapter(RobotAdapter):
                 action = np.concatenate([arm, [1.0 - 2.0 * env._gripper_fraction]])
                 t0 = time.perf_counter()
                 env._current_obs, env._current_reward, env._current_done, env._current_info = (
-                    env.handle.step(action)
+                    self._ia_watched_step(action)
                 )
                 env._sim_physics_wall_s += time.perf_counter() - t0
                 env.gripper_link_wxyz_xyz = np.concatenate([
@@ -123,6 +210,9 @@ class LiberoRobotAdapter(RobotAdapter):
             self._ia_hold_ticks += 1
             if self._ia_hold_ticks % env._subsample_rate == 0:
                 env._record_frame()             # does nothing if video is off
+            return True
+        finally:
+            self._ia_lock.release()
 
     def apply_teleop(self, move: dict[str, Any]) -> None:
         raise NotImplementedError("HUMAN mode (teleop) is added in a later step")
