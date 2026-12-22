@@ -1,4 +1,4 @@
-"""Bus: how parts talk. Impls later: inproc, tcp, zmq."""
+"""Bus: how parts talk. Impls: inproc (now), tcp, zmq (later)."""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod

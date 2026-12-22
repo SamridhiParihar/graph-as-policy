@@ -2,14 +2,14 @@
 
 
 def test_imports():
-    from intervention.bus import Bus
+    from intervention.bus import Bus, InProcBus, make_bus  # noqa: F401
     from intervention.contracts import Message, Mode
     from intervention.harness import HarnessAdapter
     from intervention.panel import ControlPanel
     from intervention.recorder import EpisodeWriter
     from intervention.resume import ResumePolicy
-    from intervention.robot import RobotAdapter
-    from intervention.switch import Switch
+    from intervention.robot import LiberoRobotAdapter, RobotAdapter  # noqa: F401
+    from intervention.switch import SimpleSwitch, Switch  # noqa: F401
     from intervention.teleop import GamepadSource, TeleopDevice
     import intervention.run  # noqa: F401
 
