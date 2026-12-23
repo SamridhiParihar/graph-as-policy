@@ -14,12 +14,12 @@ import threading
 from typing import Any, Callable
 
 from intervention.bus.base import Bus
-from intervention.contracts.channels import CONTROL, HANDBACK, MOVE, PAUSE, RESUME, TAKEOVER, TELEOP
+from intervention.contracts.channels import CONTINUE, CONTROL, HANDBACK, MOVE, PAUSE, RESUME, TAKEOVER, TELEOP
 from intervention.contracts.messages import MessageMaker
 from intervention.contracts.move import Move
 from intervention.teleop.base import TeleopDevice
 
-COMMANDS = (PAUSE, TAKEOVER, HANDBACK, RESUME)
+COMMANDS = (PAUSE, TAKEOVER, HANDBACK, RESUME, CONTINUE)
 
 
 class WebTeleop(TeleopDevice):
@@ -37,10 +37,11 @@ class WebTeleop(TeleopDevice):
     def allowed(self, key: str | None) -> bool:
         return key is not None and secrets.compare_digest(key.encode(), self.key.encode())
 
-    def command(self, name: str) -> dict[str, Any]:
+    def command(self, name: str, choice: str | None = None) -> dict[str, Any]:
+        """choice: where to go on, for CONTINUE."""
         if name not in COMMANDS:
             raise ValueError("unknown command")
-        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, name, {"reason": "web page"}), 2.0)
+        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, name, {"reason": "web page", "choice": choice}), 2.0)
         ok = reply is not None and bool(reply.data["ok"])
         why = "no reply, press again" if reply is None else reply.data["info"]
         return {"ok": ok, "why": why, **self._state()}

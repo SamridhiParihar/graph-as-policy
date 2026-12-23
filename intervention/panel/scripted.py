@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import CONTROL, NODE_STARTED, PAUSE, RESUME, STATUS
 from intervention.contracts.messages import Message, MessageMaker
+from intervention.contracts.modes import Mode
 from intervention.panel.base import ControlPanel
 from intervention.switch.simple import SimpleSwitch
 
 
 class ScriptedPanel(ControlPanel):
     """Sends PAUSE once, when a node whose id contains `node` starts, and
-    RESUME `hold_s` seconds after the arm is really being held."""
+    RESUME `hold_s` seconds after the arm is really being held. If a human
+    ends the pause first (resume or take over), no RESUME is sent."""
 
     def __init__(self, bus: Bus, switch: SimpleSwitch, node: str, hold_s: float) -> None:
         self._bus, self._switch = bus, switch
@@ -49,7 +52,14 @@ class ScriptedPanel(ControlPanel):
         if not self.send(PAUSE):
             return
         while self._switch.hold_ticks == ticks:      # harness has not reached a move yet
-            if self._stop.wait(0.05):
+            if not self._still_paused():
                 return
-        self._stop.wait(self._hold_s)
+        until = time.monotonic() + self._hold_s
+        while time.monotonic() < until:
+            if not self._still_paused():
+                return
         self.send(RESUME)
+
+    def _still_paused(self) -> bool:
+        """Wait a moment. False = the run is over, or a human ended this pause."""
+        return not self._stop.wait(0.05) and self._switch.mode is Mode.PAUSED

@@ -8,6 +8,11 @@ Keys while running: p = pause, t = take over, h = hand back, r = resume.
 ``--view web`` shows the robot's cameras on a small web page. ``--teleop web``
 does that too, and lets you drive the arm there. ``--bus zmq`` lets a gamepad on
 another machine join, see ``intervention/remote.py``. ``--no-takeover`` runs plain GaP.
+
+After you drove and handed back, ``--resume`` says where GaP goes on:
+ask = you choose from a list (default), next = with the move after the one you
+stopped (so finish that move yourself), restart = the same step from its beginning.
+With next and restart you are asked too if that looks wrong for what the gripper holds.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from intervention.bus import DEFAULT_PORT, KINDS, make_bus
 from intervention.contracts.modes import Mode
 from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
+from intervention.resume import DEFAULT_POLICY, POLICIES
 from intervention.robot import HoldProbe, LiberoRobotAdapter
 from intervention.switch import SimpleSwitch
 from intervention.switch.simple import MOVE_FRESH_S
@@ -35,7 +41,7 @@ class Takeover:
 
     def __init__(self, connector: Any, args: argparse.Namespace) -> None:
         self.bus = make_bus("zmq", host=True, port=args.bus_port) if args.bus == "zmq" else make_bus(args.bus)
-        self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age)
+        self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age, resume=POLICIES[args.resume]())
         robot = LiberoRobotAdapter(connector.env, self.switch)
         self.probe = HoldProbe(robot)
         self.switch.attach_robot(self.probe)
@@ -67,6 +73,13 @@ class Takeover:
         for address in addresses:
             print(address, flush=True)
 
+    def tell(self, text: str) -> None:
+        """Show the human a line, also when the output goes to a log file."""
+        print(text, flush=True)
+        for panel in self.panels:
+            if isinstance(panel, TerminalPanel):
+                panel.tell(text)
+
     def interrupt(self, signum: int, frame: Any) -> None:
         # Ctrl+C while paused: free waiting harness threads first, or the exit
         # would wait for them. From a thread, as a signal handler must not take locks.
@@ -80,6 +93,12 @@ class Takeover:
             panel.close()
         self.switch.close()
         self.bus.close()
+
+
+def _outcome(result: Any, metric: Any) -> str:
+    reward = f"{metric[1]:.1f}" if metric else "?"
+    graph_ok = "graph OK" if result.success else f"graph FAIL ({result.exit_status}: {result.error})"
+    return f"reward {reward} | {graph_ok}"
 
 
 def run_one(args: argparse.Namespace, seed: int) -> str:
@@ -103,6 +122,8 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             metric = connector.check_success()
         except Exception as exc:  # noqa: BLE001
             print(f"check_success failed: {exc!r}", flush=True)
+        if takeover is not None:                    # the video can take longer than half a minute
+            takeover.tell(f"finished: {_outcome(result, metric)}. Saving the video, please wait ...")
     finally:
         signal.signal(signal.SIGINT, old_handler)
         try:
@@ -112,9 +133,7 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
         finally:
             connector.close()
 
-    reward = f"{metric[1]:.1f}" if metric else "?"
-    graph_ok = "graph OK" if result.success else f"graph FAIL ({result.exit_status}: {result.error})"
-    line = (f"seed {seed}: reward {reward} | {graph_ok} | {result.duration_s:.0f} s "
+    line = (f"seed {seed}: {_outcome(result, metric)} | {result.duration_s:.0f} s "
             f"(wall {time.time() - t0:.0f} s) | {trace_dir}")
     if takeover is not None:
         pauses = takeover.probe.pauses
@@ -126,6 +145,8 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             line += f"\n  {what} at sim step {p['sim_step']}: {p['ticks']} hold ticks, max joint drift {drift} rad"
         if takeover.probe.drive_ticks:
             line += f"\n  driven by hand: {takeover.probe.drive_ticks} ticks"
+        for c in takeover.switch.continued:
+            line += f"\n  went on with: {c['label']} (chosen by: {c['who']})"
         ages = sorted(takeover.switch.move_ages)
         if ages or takeover.switch.dropped_moves:
             line += f"\n  moves: {len(ages)} taken, {takeover.switch.dropped_moves} dropped as too old"
@@ -155,6 +176,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="for --bus zmq: uses this port and the next one")
     ap.add_argument("--max-move-age", type=float, default=MOVE_FRESH_S, metavar="S",
                     help="an older Move does not drive the arm, and it stops this long after the connection is lost")
+    ap.add_argument("--resume", choices=list(POLICIES), default=DEFAULT_POLICY,
+                    help="where GaP goes on after you drove: ask you (default), next move, or restart the step")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",

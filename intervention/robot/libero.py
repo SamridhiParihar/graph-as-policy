@@ -62,6 +62,7 @@ DRIVE_LEAD_RAD = 0.15         # the same for turning
 DRIVE_GAIN = 3.0              # the joint controller lags behind its goal: ask for more than the distance left
 DAMPING = 0.02                # keeps joint speeds small when the arm is nearly stretched out
 SAG_MAX = 0.03                # rad
+EMPTY_GAP_M = 0.005           # fingers told to close, but further apart than this: something is between them
 
 
 def _pictures_in(obs: dict[str, Any]) -> dict[str, Any]:
@@ -147,9 +148,13 @@ class LiberoRobotAdapter(RobotAdapter):
         env = self._ia_env
         obs = getattr(env, "_current_obs", None)
         joints = obs.get("robot0_joint_pos") if isinstance(obs, dict) else None
+        fingers = obs.get("robot0_gripper_qpos") if isinstance(obs, dict) else None
+        opened = float(getattr(env, "_gripper_fraction", 1.0))
+        holding = None if fingers is None else opened < 0.5 and float(np.abs(fingers).sum()) > EMPTY_GAP_M
         return {
             "joints": None if joints is None else [float(j) for j in joints],
-            "gripper_fraction": float(getattr(env, "_gripper_fraction", 1.0)),
+            "gripper_fraction": opened,
+            "holding": holding,
             "sim_step": int(getattr(env, "_sim_step_count", 0)),
         }
 

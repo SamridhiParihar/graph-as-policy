@@ -2,10 +2,17 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Sequence
+
+from intervention.contracts.resume import Choice
 
 
 class ResumePolicy(ABC):
+    name: str                 # who chose, for the log
+
     @abstractmethod
-    def choose(self, context: dict[str, Any]) -> tuple[str, str]:
-        """Return (node_id, who_chose), e.g. ("pick_bowl.grasp", "human")."""
+    def choose(self, choices: Sequence[Choice]) -> Choice | None:
+        """Pick one of the possible choices. None = ask the human.
+
+        The arm is held still meanwhile. A choice with a warning is not
+        followed blindly: the human is asked then too."""

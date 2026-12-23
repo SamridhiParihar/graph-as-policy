@@ -37,7 +37,9 @@ PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <style>
 body{margin:0;padding:12px;background:#111;color:#eee;font:16px system-ui,sans-serif}
 #mode{display:inline-block;padding:4px 12px;border-radius:6px;background:#555;font-weight:700}
-#mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}
+#mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}#mode.RESYNC{background:#7e22ce}
+#choices[hidden]{display:none}#choices button{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 14px}#choices small{display:block;color:#fbbf24;font-weight:400}
+#choices{max-width:560px}
 #node,#age{margin-left:12px}#age{color:#aaa}
 img{display:block;width:100%;margin-top:12px}
 #panel{margin-top:12px}#panel[hidden]{display:none}
@@ -52,7 +54,7 @@ kbd{background:#333;border-radius:4px;padding:1px 7px;font:inherit}kbd.on{backgr
 <div id="panel" hidden>
 <button data-do="PAUSE">Pause (P)</button><button data-do="TAKEOVER">Take over (T)</button>
 <button data-do="HANDBACK">Hand back (H)</button><button data-do="RESUME">Resume (R)</button>
-<div id="say"></div>
+<div id="say"></div><div id="choices" hidden></div>
 <div id="keys">
 <span><kbd data-key="KeyW">W</kbd> <kbd data-key="KeyS">S</kbd> away / towards you</span>
 <span><kbd data-key="KeyA">A</kbd> <kbd data-key="KeyD">D</kbd> left / right</span>
@@ -99,7 +101,8 @@ const secret = new URLSearchParams(location.search).get("key");
 const DIRS = {KeyW: ["away", 1], KeyS: ["away", -1], KeyD: ["right", 1], KeyA: ["right", -1],
               KeyQ: ["up", 1], KeyE: ["up", -1], KeyJ: ["turn", 1], KeyL: ["turn", -1]};
 const DO = {KeyP: "PAUSE", KeyT: "TAKEOVER", KeyH: "HANDBACK", KeyR: "RESUME"};
-const CAN = {AUTO: ["PAUSE", "TAKEOVER"], PAUSED: ["TAKEOVER", "HANDBACK", "RESUME"], HUMAN: ["PAUSE", "HANDBACK"]};
+const CAN = {AUTO: ["PAUSE", "TAKEOVER"], PAUSED: ["TAKEOVER", "HANDBACK", "RESUME"], HUMAN: ["PAUSE", "HANDBACK"],
+             RESYNC: ["TAKEOVER"]};
 const held = new Set();
 let fast = false, state = {}, grip = null, wasHeld = false, bad = "";
 async function post(path, body) {
@@ -108,7 +111,27 @@ async function post(path, body) {
   if (!r.ok) throw new Error(r.status === 403 ? "wrong key in the address: open the address from the terminal" : "error " + r.status);
   return r.json();
 }
+// ---- after a hand-back: where to go on ----
+let listed = "";
+function showChoices(open, pick) {
+  const list = open ? state.choices || [] : [], now = JSON.stringify(list);
+  if (now === listed) return;                 // do not rebuild buttons under a finger
+  listed = now;
+  $("choices").hidden = !list.length;
+  $("choices").replaceChildren(...list.map(c => {
+    const b = document.createElement("button");
+    b.textContent = c.label;
+    if (c.warning) {
+      const w = document.createElement("small");
+      w.textContent = "\\u26a0 " + c.warning;
+      b.append(w);
+    }
+    b.onclick = () => pick(c);
+    return b;
+  }));
+}
 function show() {
+  showChoices(state.mode === "RESYNC", c => command("CONTINUE", c.id));
   const allowed = (CAN[state.mode] || []).filter(c =>
     state.mode !== "PAUSED" || (c !== "RESUME" || !state.driven) && (c !== "HANDBACK" || state.driven));
   document.querySelectorAll("[data-do]").forEach(b => b.disabled = !allowed.includes(b.dataset.do));
@@ -119,11 +142,12 @@ function show() {
   $("say").className = bad ? "bad" : "";
   $("say").textContent = bad || (state.mode === "HUMAN" ? (state.ready ? "You are driving" : waiting)
     : state.mode === "PAUSED" ? (!state.ready ? waiting : state.driven ? "Paused. Hand back when you are done"
-    : "Paused") : "");
+    : "Paused") : state.mode === "RESYNC" ? "Where should GaP go on? The arm holds still."
+    + (state.warning ? " \\u26a0 " + state.warning : "") : "");
 }
-async function command(name) {
+async function command(name, choice) {
   held.clear();
-  try { const r = await post("command", {command: name}); state = r; bad = r.ok ? "" : r.why; }
+  try { const r = await post("command", {command: name, choice}); state = r; bad = r.ok ? "" : r.why; }
   catch (e) { bad = e.message; }
   show();
 }
@@ -323,7 +347,7 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/move":
                 reply = teleop.move(data)
             elif self.path == "/command":
-                reply = teleop.command(data["command"])
+                reply = teleop.command(data["command"], data.get("choice"))
             elif self.path == "/state":
                 reply = teleop.state()
             else:

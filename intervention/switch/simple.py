@@ -1,4 +1,4 @@
-"""SimpleSwitch: AUTO / PAUSED with active hold / HUMAN.
+"""SimpleSwitch: AUTO / PAUSED with active hold / HUMAN / RESYNC.
 
 - AUTO: harness moves pass straight through (the gate only reads `mode`).
 - PAUSED: the harness waits, before its next move or in the middle of one; the
@@ -11,8 +11,10 @@
   and each Move brings back the newest clock its device has seen. So the age
   covers the way there and back, and no two machines need the same time.
 - Hand-back after driving: every step begun before it is outdated. Its thread
-  gets ``StepOutdated`` at its next move, so the harness starts the step again.
-- Commands arrive on the "control" channel (PAUSE, RESUME, TAKEOVER, HANDBACK)
+  gets ``StepOutdated`` at its next move, which says where to go on.
+- The ResumePolicy picks that place. If it asks the human, or its pick has a
+  warning, the mode is RESYNC: the arm is held still until CONTINUE says where.
+- Commands arrive on the "control" channel (PAUSE, RESUME, TAKEOVER, HANDBACK, CONTINUE)
   and are answered with an ACK; every mode change is announced on "status".
 """
 from __future__ import annotations
@@ -21,30 +23,34 @@ import math
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import (
-    CONTROL, CONTROL_ACK, HANDBACK, MODE, MOVE, PAUSE, RESUME, STATE, STATUS, SWITCH_STATE,
-    TAKEOVER, TELEOP,
+    CONTINUE, CONTINUED, CONTROL, CONTROL_ACK, HANDBACK, MODE, MOVE, PAUSE, RESUME, STATE, STATUS,
+    SWITCH_STATE, TAKEOVER, TELEOP,
 )
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.contracts.modes import Mode
 from intervention.contracts.move import Move
 from intervention.contracts.restart import StepOutdated
+from intervention.contracts.resume import BASIC_CHOICES, SAME_STEP, Choice
+from intervention.resume import ResumePolicy, RestartStep
 from intervention.robot.base import RobotAdapter
 from intervention.switch.base import Switch
 
 MOVE_FRESH_S = 0.3            # a Move older than this no longer drives the arm
 STATE_HUMAN_S = 0.05          # how often the state goes out while the human drives
 STATE_S = 0.25                # ... and otherwise
-TICKING = (Mode.PAUSED, Mode.HUMAN)
+TICKING = (Mode.PAUSED, Mode.HUMAN, Mode.RESYNC)
 
 
 class SimpleSwitch(Switch):
     def __init__(self, bus: Bus | None = None, robot: RobotAdapter | None = None,
-                 hold_hz: float = 20.0, move_fresh_s: float = MOVE_FRESH_S) -> None:
+                 hold_hz: float = 20.0, move_fresh_s: float = MOVE_FRESH_S,
+                 resume: ResumePolicy | None = None) -> None:
         self._mode = Mode.AUTO
         self._auto = threading.Event()
         self._auto.set()
@@ -65,6 +71,12 @@ class SimpleSwitch(Switch):
         self._driving = False                  # a tick is using the human's Move
         self._ticked_at = 0.0
         self._handbacks = 0
+        self._resume = resume or RestartStep()
+        self._find_choices: Callable[[], Sequence[Choice]] = lambda: BASIC_CHOICES
+        self._choices: tuple[Choice, ...] = ()         # what the human can pick from, in RESYNC
+        self._warning = ""
+        self._go_on = SAME_STEP                        # where to go on after the last hand-back
+        self.continued: list[dict[str, Any]] = []      # every choice so far, for the run's summary
         self._step = threading.local()         # .began = hand-backs so far when the step began
         self._bus = bus
         self._mk = MessageMaker("switch")
@@ -123,7 +135,13 @@ class SimpleSwitch(Switch):
         began = getattr(self._step, "began", None)
         if began is not None and began != self._handbacks:
             self.end_step()            # raise once: clean-up code may still move the robot
-            raise StepOutdated("a human drove the robot")
+            raise StepOutdated(choice=self._go_on, robot_state=self.robot_state())
+
+    def set_choices(self, choices: Callable[[], Sequence[Choice]]) -> None:
+        self._find_choices = choices
+
+    def robot_state(self) -> dict[str, Any]:
+        return {} if self._robot is None else self._robot.get_state()
 
     # ---- extras ------------------------------------------------------------
     def attach_robot(self, robot: RobotAdapter) -> None:
@@ -148,9 +166,11 @@ class SimpleSwitch(Switch):
 
     def state(self) -> dict[str, Any]:
         """What a teleop device needs to know, with the clock its next Move must bring back."""
-        gripper = None if self._robot is None else self._robot.get_state().get("gripper_fraction")
-        return {"clock": time.monotonic(), "mode": self._mode.value, "driven": self.driven,
-                "ready": self.ready, "gripper": gripper}
+        state = {"clock": time.monotonic(), "mode": self._mode.value, "driven": self.driven,
+                 "ready": self.ready, "gripper": self.robot_state().get("gripper_fraction")}
+        if state["mode"] == Mode.RESYNC.value:
+            state |= {"choices": [c.to_dict() for c in self._choices], "warning": self._warning}
+        return state
 
     # ---- internals ---------------------------------------------------------
     def _state_loop(self) -> None:
@@ -168,11 +188,11 @@ class SimpleSwitch(Switch):
                                   timeout=STATE_HUMAN_S if mode is Mode.HUMAN else STATE_S)
 
     def _on_control(self, msg: Message) -> None:
-        info = self._command(msg.type, msg.data.get("reason", "panel"))
+        info = self._command(msg.type, msg.data.get("reason", "panel"), msg.data.get("choice"))
         if self._bus is not None:
             self._bus.publish(CONTROL_ACK, self._mk.ack(msg, ok=not info, info=info))
 
-    def _command(self, command: str, reason: str) -> str:
+    def _command(self, command: str, reason: str, choice: Any = None) -> str:
         """Do a command. Returns why not, or "" if done."""
         mode = self._mode
         if command == PAUSE:                       # from HUMAN too: take the hands off
@@ -186,17 +206,54 @@ class SimpleSwitch(Switch):
         elif command == HANDBACK:
             if mode is not Mode.HUMAN and not self.driven:
                 return "you have not taken over"
+            if mode is Mode.RESYNC:
+                return "choose where to go on"
             with self._cv:
                 # No more ticks can start, and a running one has finished with the
                 # human's Move, before we look at `driven`.
                 self._mode = Mode.PAUSED if mode is Mode.HUMAN else mode
                 self._cv.wait_for(lambda: not self._driving, timeout=2.0)
-                if self.driven:
-                    self._handbacks += 1
-            self.set_mode(Mode.AUTO, reason)
+            if self.driven:
+                self._hand_back(reason)
+            else:
+                self.set_mode(Mode.AUTO, reason)       # nothing changed: finish the move
+        elif command == CONTINUE:
+            if mode is not Mode.RESYNC:
+                return "nothing to choose now"
+            chosen = next((c for c in self._choices if c.id == choice), None)
+            if chosen is None:
+                return "not one of the choices"
+            self._continue_at(chosen, "human", reason)
         else:
             return f"unknown command {command}"
         return ""
+
+    def _hand_back(self, reason: str) -> None:
+        """Go on where the policy says, or let the human choose."""
+        try:
+            choices = tuple(self._find_choices())
+        except Exception as exc:  # noqa: BLE001 - a hand-back must always work
+            print(f"[intervention.switch] only the basic choices: {exc!r}", flush=True)
+            choices = BASIC_CHOICES
+        try:
+            choice = self._resume.choose(choices)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[intervention.switch] the resume policy failed, asking the human: {exc!r}", flush=True)
+            choice = None
+        if choice is not None and not choice.warning:
+            self._continue_at(choice, self._resume.name, reason)
+            return
+        self._choices = choices
+        self._warning = "" if choice is None else f"{choice.label}: {choice.warning}"
+        self.set_mode(Mode.RESYNC, reason)
+
+    def _continue_at(self, choice: Choice, who: str, reason: str) -> None:
+        self._go_on = choice.id
+        self._handbacks += 1
+        self.continued.append({"choice": choice.id, "label": choice.label, "who": who})
+        if self._bus is not None:
+            self._bus.publish(STATUS, self._mk.make(STATUS, CONTINUED, {"choice": choice.to_dict(), "who": who}))
+        self.set_mode(Mode.AUTO, reason)
 
     def _on_teleop(self, msg: Message) -> None:
         if msg.type != MOVE:

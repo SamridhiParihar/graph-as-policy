@@ -3,7 +3,8 @@ from intervention.contracts.messages import ACK, FORMAT_VERSION, Message, Messag
 from intervention.contracts.modes import Mode
 from intervention.contracts.move import Move
 from intervention.contracts.restart import StepOutdated
+from intervention.contracts.resume import Choice
 from intervention.contracts import channels
 
-__all__ = ["ACK", "channels", "FORMAT_VERSION", "Message", "MessageMaker", "Mode", "Move",
+__all__ = ["ACK", "channels", "Choice", "FORMAT_VERSION", "Message", "MessageMaker", "Mode", "Move",
            "StepOutdated", "ack_channel"]

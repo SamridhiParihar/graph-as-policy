@@ -44,6 +44,7 @@ from .nodes import (
     execute_script_node,
     execute_tool_node,
 )
+from .jump import JumpTo, needed_first, only_calculates
 from .observation_stream import ObservationStream, start_observation_stream
 from .tracing import DagTrace
 from .validate import validate_workflow
@@ -235,8 +236,13 @@ class WorkflowExecutor:
 
         # Intervention adapter: told when each tool/script node starts and
         # ends (``node_started(id)``, ``node_finished(id, success, error)``).
+        # It can also ask for a node to run again (``wants_restart``) or for
+        # the run to go on at another node (``jump_target``, see ``jump.py``).
         # Default ``None`` = no calls at all.
         self.intervention = intervention
+        self._top_scope = _ScopeState()
+        self._open_scopes: dict[str, _ScopeState] = {}   # subgraphs running now, by top-level node
+        self._landing: JumpTo | None = None              # a jump into the middle of a subgraph
 
         # Cross-subgraph outputs: {subgraph_name: {output_name: value}}.
         # Most-recent run wins.
@@ -313,6 +319,8 @@ class WorkflowExecutor:
 
         self._initialize_trace_graph()
         self.trace.copy_workflow(self.workflow_dir)
+        if getattr(self.intervention, "run_started", None) is not None:
+            self._report_node("run_started", self)
 
         # The observation stream starts only when the constructor was
         # given a poll fn (the connector's ``get_observation``). Workflow
@@ -365,7 +373,7 @@ class WorkflowExecutor:
 
     def _run_top_level(self) -> None:
         """Walk the top-level workflow."""
-        scope = _ScopeState()
+        scope = self._top_scope = _ScopeState()
         scope.local_outputs[RESERVED_INPUT_PSEUDOSTATE] = {
             OBSERVATION_STREAM_INPUT_NAME: self.observation_stream,
             **self.initial_inputs,
@@ -450,8 +458,11 @@ class WorkflowExecutor:
         edges: tuple[tuple[str, str], ...],
         cond_edges: dict[str, Any],
         scope_name: str,
+        start_at: str | None = None,
     ) -> str | None:
         """Run a single scope (workflow or subgraph) to completion.
+
+        ``start_at`` begins at that node instead of the ``START`` edges.
 
         Returns the name of the terminal node reached (one whose outgoing
         edge is to ``END``), or ``None`` if the scope ended via an
@@ -470,6 +481,8 @@ class WorkflowExecutor:
             if src == START and dst not in seen_in_frontier:
                 frontier.append(dst)
                 seen_in_frontier.add(dst)
+        if start_at is not None:
+            frontier, seen_in_frontier = [start_at], {start_at}
 
         terminal_node: str | None = None
         super_step = 0
@@ -515,9 +528,18 @@ class WorkflowExecutor:
                     return terminal_node
 
                 # Run all ready_regular nodes concurrently.
-                results = self._run_super_step(
-                    ready_regular, nodes, scope, scope_name,
-                )
+                try:
+                    results = self._run_super_step(
+                        ready_regular, nodes, scope, scope_name,
+                    )
+                except JumpTo as jump:
+                    if scope is not self._top_scope:
+                        raise                   # targets are found from the top level
+                    logger.info("going on at %s after a human takeover", jump)
+                    self._landing = jump if jump.inner else None
+                    scope.completed_nodes -= self._forward_reachable(jump.top, outgoing, cond_edges)
+                    frontier, seen_in_frontier = [jump.top], {jump.top}
+                    continue
 
                 # Fold results back; advance frontier.
                 for node_name, result in results.items():
@@ -670,7 +692,13 @@ class WorkflowExecutor:
             try:
                 return self._execute_node(full_id, node, scope, scope_name)
             except BaseException as exc:
-                if self.intervention is None or not self._wants_restart(full_id, exc):
+                if self.intervention is None:
+                    raise
+                target = self._ask_intervention("jump_target", full_id, exc)
+                if target:
+                    running = self._open_scopes.get(target.partition(".")[0])
+                    raise JumpTo(target, running and running.local_outputs) from exc
+                if not self._ask_intervention("wants_restart", full_id, exc):
                     raise
                 logger.info("[%s] restarting after a human takeover", full_id)
 
@@ -745,14 +773,15 @@ class WorkflowExecutor:
         except Exception:
             logger.exception("intervention.%s raised; execution continues", event)
 
-    def _wants_restart(self, full_id: str, exc: BaseException) -> bool:
-        """Ask the intervention adapter if this node must run again from its beginning."""
-        ask = getattr(self.intervention, "wants_restart", None)
+    def _ask_intervention(self, question: str, full_id: str, exc: BaseException) -> Any:
+        """``wants_restart``: must this node run again from its beginning?
+        ``jump_target``: at which other node must the run go on?"""
+        ask = getattr(self.intervention, question, None)
         try:
-            return ask is not None and bool(ask(full_id, exc))
+            return None if ask is None else ask(full_id, exc)
         except Exception:
-            logger.exception("intervention.wants_restart raised; not restarting")
-            return False
+            logger.exception("intervention.%s raised; ignored", question)
+            return None
 
     def _lookup_bundle_for_scope(self, scope_name: str) -> str:
         """Map a scope name back to the owning subgraph's `skill` field."""
@@ -798,13 +827,21 @@ class WorkflowExecutor:
         visit_start = time.perf_counter()
         terminal: str | None
         error_path = False
+        landing = None
+        if parent_scope is self._top_scope:
+            self._open_scopes[node_name] = scope
+            if self._landing is not None and self._landing.top == node_name:
+                landing, self._landing = self._landing, None
         try:
+            if landing is not None:
+                self._prepare_landing(landing, sg, sg_name, scope)
             terminal = self._run_scope(
                 scope=scope,
                 nodes=sg.nodes,
                 edges=sg.edges,
                 cond_edges=sg.conditional_edges,
                 scope_name=sg_name,
+                start_at=landing.inner if landing is not None else None,
             )
         except Exception as exc:
             if sg.on_error is None or is_terminal(exc):
@@ -819,6 +856,9 @@ class WorkflowExecutor:
             )
             terminal = None
             error_path = True
+        finally:
+            if self._open_scopes.get(node_name) is scope:
+                del self._open_scopes[node_name]
 
         # Compute the subgraph's exit condition.
         exit_value: str
@@ -894,6 +934,21 @@ class WorkflowExecutor:
         # condition under a reserved key. Top-level conditional_edges on
         # the subgraph node read `_exit` to dispatch.
         return {**bound_outputs, "_exit": exit_value}
+
+    def _prepare_landing(
+        self, jump: JumpTo, sg: SubgraphDef, sg_name: str, scope: _ScopeState,
+    ) -> None:
+        """Give a node in the middle of a subgraph the outputs of the nodes before it."""
+        for name, value in jump.kept.items():
+            scope.local_outputs.setdefault(name, value)      # the inputs ("in") are bound afresh
+        first = needed_first(
+            jump.inner, sg.nodes, sg.edges, sg.conditional_edges, sg.outputs, scope.local_outputs,
+            lambda node: only_calculates(node, self.workflow_dir, self.tool_registry),
+        )
+        if first is None:
+            raise PipelineError(f"cannot go on at {jump}: it needs a step that was skipped")
+        for name in first:
+            scope.local_outputs[name] = self._dispatch_node(name, sg.nodes[name], scope, sg_name)
 
     def _run_validate_checkpoints(
         self,

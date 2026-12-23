@@ -8,13 +8,13 @@ from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import (
-    CONTROL, HANDBACK, MOVE, NODE_RESTARTED, NODE_STARTED, PAUSE, RESUME, STATUS, SWITCH_STATE,
+    CONTINUE, CONTROL, HANDBACK, MOVE, NODE_RESTARTED, NODE_STARTED, PAUSE, RESUME, STATUS, SWITCH_STATE,
     TAKEOVER, TELEOP,
 )
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.contracts.move import Move
 
-COMMANDS = (PAUSE, TAKEOVER, HANDBACK, RESUME)
+COMMANDS = (PAUSE, TAKEOVER, HANDBACK, RESUME, CONTINUE)
 ONLINE_S = 1.0                # no word from the Switch for this long = no connection
 
 
@@ -36,11 +36,11 @@ class SwitchLink:
             online = time.monotonic() - self._heard_at < ONLINE_S
             return {**self._state, "online": online, "node": self._node}
 
-    def command(self, name: str, timeout_s: float = 2.0) -> tuple[bool, str]:
-        """(done, why not)"""
+    def command(self, name: str, choice: str | None = None, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """(done, why not). choice: where to go on, for CONTINUE."""
         if name not in COMMANDS:
             raise ValueError("unknown command")
-        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, name, {"reason": self._mk.source}), timeout_s)
+        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, name, {"reason": self._mk.source, "choice": choice}), timeout_s)
         if reply is None:
             return False, "no reply, press again"
         return bool(reply.data["ok"]), reply.data["info"]

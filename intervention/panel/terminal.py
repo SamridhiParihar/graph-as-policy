@@ -1,5 +1,7 @@
 """TerminalPanel: p = pause, t = take over, h = hand back, r = resume, plus one status line.
 
+When the human must choose where to go on, it lists the choices, each with its own key.
+
 Talks to the terminal directly (/dev/tty), so it keeps working when the
 program's own output is redirected to a log file:
 ``python -m intervention.run ... > run.log 2>&1``
@@ -15,13 +17,14 @@ from typing import Any
 
 from intervention.bus.base import Bus
 from intervention.contracts.channels import (
-    CONTROL, HANDBACK, MODE, NODE_FINISHED, NODE_RESTARTED, NODE_STARTED, PAUSE, RESUME, STATUS,
-    TAKEOVER,
+    CONTINUE, CONTINUED, CONTROL, HANDBACK, MODE, NODE_FINISHED, NODE_RESTARTED, NODE_STARTED, PAUSE,
+    RESUME, STATE, STATUS, SWITCH_STATE, TAKEOVER,
 )
 from intervention.contracts.messages import Message, MessageMaker
 from intervention.panel.base import ControlPanel
 
 KEYS = {"p": PAUSE, "t": TAKEOVER, "h": HANDBACK, "r": RESUME}
+CHOICE_KEYS = "123456789abcdefgijklmnoqsuvwxyz"      # without p, t, h, r
 
 
 class TerminalPanel(ControlPanel):
@@ -31,6 +34,7 @@ class TerminalPanel(ControlPanel):
         self._ack_timeout_s = ack_timeout_s
         self._status: dict[str, Any] = {"mode": "AUTO", "node": "-", "failed": "", "note": ""}
         self._lock = threading.Lock()
+        self._choices: list[dict[str, Any]] = []       # the ones on the screen now
         self._fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)   # OSError if there is no terminal
         self._saved = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)             # keys arrive without Enter; Ctrl+C still works
@@ -38,12 +42,13 @@ class TerminalPanel(ControlPanel):
         self._write("keys: p = pause | t = take over | h = hand back | r = resume | Ctrl+C = stop the run\r\n")
         self.show({})
         bus.subscribe(STATUS, self._on_status)
+        bus.subscribe(SWITCH_STATE, self._on_state)
         self._thread = threading.Thread(target=self._read_keys, name="panel-keys", daemon=True)
         self._thread.start()
 
     # ---- ControlPanel interface --------------------------------------------
-    def send(self, command: str) -> bool:
-        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, command), self._ack_timeout_s)
+    def send(self, command: str, choice: str | None = None) -> bool:
+        reply = self._bus.request(CONTROL, self._mk.make(CONTROL, command, {"choice": choice}), self._ack_timeout_s)
         ok = reply is not None and bool(reply.data["ok"])
         why = "no reply, press again" if reply is None else reply.data["info"]
         self.show({"note": f"{command} ✅" if ok else f"{command} ❌ {why}"})
@@ -93,8 +98,23 @@ class TerminalPanel(ControlPanel):
             self.show({"node": msg.data["node_id"]})
         elif msg.type == NODE_RESTARTED:
             self.show({"note": f"starting {msg.data['node_id']} again"})
+        elif msg.type == CONTINUED:
+            self.tell(f"going on with: {msg.data['choice']['label']} (chosen by: {msg.data['who']})")
         elif msg.type == NODE_FINISHED and msg.data["error"]:
             self.show({"failed": f"{msg.data['node_id']}: {msg.data['error']}"})
+
+    def _on_state(self, msg: Message) -> None:
+        choices = msg.data.get("choices", []) if msg.type == STATE else []
+        if choices == self._choices:
+            return
+        self._choices = choices
+        if choices:
+            lines = ["where should the harness go on? The arm holds still."]
+            if msg.data.get("warning"):
+                lines.append(f"⚠️  {msg.data['warning']}")
+            lines += [f"  {key} = {c['label']}" + (f"  ⚠️  {c['warning']}" if c["warning"] else "")
+                      for key, c in zip(CHOICE_KEYS, choices)]
+            self.tell("\r\n".join(lines))
 
     def _read_keys(self) -> None:
         while not self._stop.is_set():
@@ -105,5 +125,8 @@ class TerminalPanel(ControlPanel):
             if not data:                    # terminal went away
                 return
             for key in data.decode(errors="ignore").lower():
+                choices = self._choices
                 if key in KEYS:
                     self.send(KEYS[key])
+                elif key in CHOICE_KEYS[:len(choices)]:
+                    self.send(CONTINUE, choices[CHOICE_KEYS.index(key)]["id"])

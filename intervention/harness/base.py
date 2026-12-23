@@ -15,5 +15,5 @@ class HarnessAdapter(ABC):
 
     @abstractmethod
     def wants_restart(self, node_id: str, stopped_by: BaseException) -> bool:
-        """`stopped_by` ended this node early. True = run the node again from its
+        """`stopped_by` ended this node early, and no other node was chosen. True = run the node again from its
         beginning, False = let it end as usual."""

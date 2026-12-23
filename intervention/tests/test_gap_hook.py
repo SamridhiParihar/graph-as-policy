@@ -2,12 +2,15 @@
 import json
 import threading
 import time
+from types import SimpleNamespace
 
+import pytest
 from gap_core.tools import ToolRegistry
 
 from gap.runtime.execute import execute
 from intervention.bus import InProcBus
-from intervention.contracts.channels import NODE_FINISHED, NODE_STARTED, STATUS
+from intervention.contracts import MessageMaker, Mode
+from intervention.contracts.channels import CONTROL, NODE_FINISHED, NODE_STARTED, RESUME, STATUS
 from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel
 from intervention.robot import HoldProbe, LiberoRobotAdapter
@@ -96,3 +99,34 @@ def test_graph_pauses_holds_and_resumes(tmp_path):
     assert env.threads["sim_step"] == threading.get_ident()           # hold ran in GaP's thread
     assert env._sim_step_count == 1                                     # pause used no budget
     assert NODE_STARTED in seen and NODE_FINISHED in seen
+
+
+@pytest.mark.parametrize("ended_by", [Mode.AUTO, Mode.HUMAN, "end of run"])
+def test_scripted_pause_ended_early_sends_no_resume(ended_by):
+    """Otherwise its RESUME could end a later pause that a human made."""
+    bus = InProcBus()
+    sw = SimpleSwitch(bus, SimpleNamespace(hold_in_caller_thread=False, hold=lambda: True, get_state=dict))
+    commands = []
+    bus.subscribe(CONTROL, lambda m: commands.append(m.type))
+    panel = ScriptedPanel(bus, sw, node="n_move", hold_s=0.4)
+    try:
+        bus.publish(STATUS, MessageMaker("gap").make(STATUS, NODE_STARTED, {"node_id": "n_move"}))
+        deadline = time.time() + 2
+        while sw.mode is not Mode.PAUSED and time.time() < deadline:
+            time.sleep(0.005)
+        while not sw.hold_ticks and time.time() < deadline:
+            time.sleep(0.005)
+        assert sw.mode is Mode.PAUSED and sw.hold_ticks      # the panel's own clock is running
+        if ended_by == "end of run":
+            panel.close()
+        else:
+            sw.set_mode(ended_by)
+            time.sleep(0.15)
+            sw.set_mode(Mode.PAUSED)        # the human's own pause
+        time.sleep(0.6)
+        assert RESUME not in commands
+        assert sw.mode is Mode.PAUSED
+    finally:
+        panel.close()
+        sw.close()
+        bus.close()

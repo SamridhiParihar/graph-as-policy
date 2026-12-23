@@ -13,7 +13,8 @@ CONTROL_ACK = ack_channel(CONTROL)        # Switch -> panel: "got it"
 PAUSE = "PAUSE"                           # AUTO -> PAUSED
 RESUME = "RESUME"                         # PAUSED -> AUTO (nobody drove)
 TAKEOVER = "TAKEOVER"                     # AUTO / PAUSED -> HUMAN
-HANDBACK = "HANDBACK"                     # HUMAN -> AUTO (the harness starts its step again)
+HANDBACK = "HANDBACK"                     # HUMAN -> AUTO, or -> RESYNC if the human must choose where to go on
+CONTINUE = "CONTINUE"                     # RESYNC -> AUTO; data: choice (an id from STATE)
 
 # ---- teleop: device -> Switch (stream: a newer Move replaces the older one) --
 TELEOP = "teleop"
@@ -21,7 +22,8 @@ MOVE = "MOVE"                             # data: see contracts/move.py, plus cl
 
 # ---- switch state: Switch -> teleop devices (stream, repeated all the time) --
 SWITCH_STATE = "switch_state"
-STATE = "STATE"                           # data: clock (the Switch's own), mode, driven, ready, gripper
+STATE = "STATE"                           # data: clock (the Switch's own), mode, driven, ready, gripper;
+                                          # in RESYNC also: choices, warning
 
 # ---- status: Switch -> anyone (stream) --------------------------------------
 STATUS = "status"
@@ -31,3 +33,6 @@ MODE = "MODE"                             # data: mode, prev, reason
 NODE_STARTED = "NODE_STARTED"             # data: node_id
 NODE_FINISHED = "NODE_FINISHED"           # data: node_id, success, error (both empty: it was stopped)
 NODE_RESTARTED = "NODE_RESTARTED"         # data: node_id (starts again after a hand-back)
+
+# ---- status: Switch -> anyone, after a hand-back ----------------------------
+CONTINUED = "CONTINUED"                   # data: choice (see contracts/resume.py), who

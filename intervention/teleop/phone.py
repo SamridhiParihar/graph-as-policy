@@ -52,8 +52,8 @@ class PhoneServer:
             self.teleop.send(pad.get("clock"))
         return self.link.state()
 
-    def command(self, name: str) -> dict[str, Any]:
-        ok, why = self.link.command(name)
+    def command(self, name: str, choice: str | None = None) -> dict[str, Any]:
+        ok, why = self.link.command(name, choice)
         return {**self.link.state(), "ok": ok, "why": why}
 
     def picture(self, seen: int) -> tuple[int, bytes, dict[str, str]]:
@@ -117,7 +117,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.path == "/state":
                 reply = phone.link.state()
             elif self.path == "/command":
-                reply = phone.command(data["command"])
+                reply = phone.command(data["command"], data.get("choice"))
             else:
                 self._answer(404)
                 return

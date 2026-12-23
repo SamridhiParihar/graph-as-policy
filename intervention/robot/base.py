@@ -22,7 +22,9 @@ class RobotAdapter(ABC):
 
     @abstractmethod
     def get_state(self) -> dict[str, Any]:
-        """Current joints + gripper (for hold, hand-back, recorder)."""
+        """Current joints + gripper (for hold, hand-back, recorder).
+        `holding`: is something between the fingers? None = cannot tell.
+        `sim_step`: goes up whenever the harness moves the arm."""
 
     def get_images(self) -> dict[str, Any]:
         """Newest camera pictures, {camera name: RGB array, top row first}.

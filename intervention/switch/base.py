@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from intervention.contracts.modes import Mode
+from intervention.contracts.resume import Choice
 
 
 class Switch(ABC):
@@ -27,6 +30,13 @@ class Switch(ABC):
 
     def check_step(self) -> None:
         """Raise StepOutdated if a human drove since the calling thread began its step."""
+
+    def set_choices(self, choices: Callable[[], Sequence[Choice]]) -> None:
+        """Called at a hand-back after driving: where could the harness go on?"""
+
+    def robot_state(self) -> dict[str, Any]:
+        """See RobotAdapter.get_state. {} = no robot."""
+        return {}
 
     @abstractmethod
     def set_mode(self, mode: Mode, reason: str = "") -> None:

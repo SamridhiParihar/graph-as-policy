@@ -9,7 +9,9 @@ html,body{height:100%;margin:0;overflow:hidden;background:#111;color:#eee;font:1
 body{display:flex;flex-direction:column;gap:8px;padding:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
 #top{display:flex;align-items:center;gap:10px;min-height:32px}
 #mode{padding:4px 12px;border-radius:6px;background:#555;font-weight:700}
-#mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}
+#mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}#mode.RESYNC{background:#7e22ce}
+#choices[hidden]{display:none}#choices button{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 14px}#choices small{display:block;color:#fbbf24;font-weight:400}
+#choices{position:absolute;inset:0;overflow-y:auto;touch-action:pan-y;background:#111d}
 #say{flex:1;font-weight:600;line-height:1.2}#say.bad{color:#f87171}
 #mid{flex:1;min-height:0;position:relative}
 #pic{width:100%;height:100%;object-fit:contain}#nopic{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#aaa}
@@ -29,7 +31,7 @@ body{display:grid;grid-template:"top top top" auto "l mid r" 1fr "l btn r" auto/
 .stick{width:min(26vw,46vh,190px);height:min(26vw,46vh,190px)}}
 </style>
 <div id="top"><span id="mode">-</span><span id="say">connecting...</span></div>
-<div id="mid"><img id="pic" alt="" hidden><div id="nopic">no pictures yet</div></div>
+<div id="mid"><img id="pic" alt="" hidden><div id="nopic">no pictures yet</div><div id="choices" hidden></div></div>
 <div id="buttons">
 <button data-do="PAUSE">Pause</button><button data-do="TAKEOVER">Take over</button>
 <button data-do="HANDBACK">Hand back</button><button data-do="RESUME">Resume</button>
@@ -40,7 +42,8 @@ body{display:grid;grid-template:"top top top" auto "l mid r" 1fr "l btn r" auto/
 <script>
 const $ = id => document.getElementById(id);
 const secret = new URLSearchParams(location.search).get("key");
-const CAN = {AUTO: ["PAUSE", "TAKEOVER"], PAUSED: ["TAKEOVER", "HANDBACK", "RESUME"], HUMAN: ["PAUSE", "HANDBACK"]};
+const CAN = {AUTO: ["PAUSE", "TAKEOVER"], PAUSED: ["TAKEOVER", "HANDBACK", "RESUME"], HUMAN: ["PAUSE", "HANDBACK"],
+             RESYNC: ["TAKEOVER"]};
 const wait = ms => new Promise(done => setTimeout(done, ms));
 let state = {}, bad = "", grip = null, wasOn = false;
 
@@ -78,8 +81,28 @@ async function post(path, body, ms) {
   if (!r.ok) throw new Error(r.status === 403 ? "wrong key: open the address from the terminal" : "error " + r.status);
   return r.json();
 }
+// ---- after a hand-back: where to go on ----
+let listed = "";
+function showChoices(open, pick) {
+  const list = open ? state.choices || [] : [], now = JSON.stringify(list);
+  if (now === listed) return;                 // do not rebuild buttons under a finger
+  listed = now;
+  $("choices").hidden = !list.length;
+  $("choices").replaceChildren(...list.map(c => {
+    const b = document.createElement("button");
+    b.textContent = c.label;
+    if (c.warning) {
+      const w = document.createElement("small");
+      w.textContent = "\\u26a0 " + c.warning;
+      b.append(w);
+    }
+    b.onclick = () => pick(c);
+    return b;
+  }));
+}
 function show() {
   const online = state.online, human = online && state.mode === "HUMAN";
+  showChoices(online && state.mode === "RESYNC", c => command("CONTINUE", c.id));
   const allowed = !online ? [] : (CAN[state.mode] || []).filter(c =>
     state.mode !== "PAUSED" || (c !== "RESUME" || !state.driven) && (c !== "HANDBACK" || state.driven));
   document.querySelectorAll("[data-do]").forEach(b => b.disabled = !allowed.includes(b.dataset.do));
@@ -91,14 +114,16 @@ function show() {
   $("say").textContent = bad || (!online ? "no connection to the robot, trying again..."
     : human ? (state.ready ? "You are driving" : waiting)
     : state.mode === "PAUSED" ? (!state.ready ? waiting : state.driven ? "Paused. Hand back when you are done" : "Paused")
+    : state.mode === "RESYNC" ? "Where should GaP go on?" + (state.warning ? " \\u26a0 " + state.warning : "")
     : state.node);
 }
-document.querySelectorAll("[data-do]").forEach(b => b.onclick = async () => {
+async function command(name, choice) {
   letGo();
-  try { state = await post("command", {command: b.dataset.do}, 6000); bad = state.ok ? "" : state.why; }
+  try { state = await post("command", {command: name, choice}, 6000); bad = state.ok ? "" : state.why; }
   catch (e) { bad = e.message; }
   show();
-});
+}
+document.querySelectorAll("[data-do]").forEach(b => b.onclick = () => command(b.dataset.do));
 $("grip").onclick = () => { if (state.mode === "HUMAN") grip = state.gripper > 0.5 ? 0 : 1; };
 async function drive() {
   for (;;) {
