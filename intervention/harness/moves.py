@@ -25,11 +25,14 @@ class RunningMove:
     goal: dict[str, Any] | None            # where the hand goes, if the move has one pose
     start: dict[str, Any] | None           # where the hand was
     began_at: Any                          # sim step
+    old_path: bool = False                 # follows a path that was planned before this move began
 
     def describe(self) -> str:
         """In words, as the tool's name does not tell which of several moves this is."""
         if self.name in GRIPPER_MOVES:
             return self.name.removeprefix("robot.").replace("_", " the ")
+        if self.old_path:
+            return "follow the planned path"
         if self.goal is None:
             return self.name.removeprefix("robot.").replace("_", " ")
         text = f"go to height {self.goal['z']:.2f} m"
@@ -61,6 +64,10 @@ class MoveTools:
             return None
         return running[-1].describe(), self._switch.robot_state().get("sim_step") != running[-1].began_at
 
+    def can_do_again(self) -> bool:
+        """False: the move only fits the place where the arm was when its path was planned."""
+        return not any(move.old_path for move in self._running.values())
+
     def _begin(self, name: str, kwargs: dict[str, Any], began: Any) -> RunningMove:
         goal = start = None
         try:
@@ -68,7 +75,7 @@ class MoveTools:
             start = self._tools.invoke("robot.get_ee_pose")["pose"]["position"]
         except Exception:  # noqa: BLE001 - only for the words on the screen
             pass
-        return RunningMove(name, goal, start, began)
+        return RunningMove(name, goal, start, began, old_path="trajectory" in kwargs)
 
     def invoke(self, name: str, ctx: Any | None = None, **kwargs: Any) -> Any:
         if not name.startswith("robot."):
@@ -88,6 +95,8 @@ class MoveTools:
                 if moves and (stop.choice == SKIP_MOVE or stop.choice == NEXT_MOVE and begun):
                     return self._result_of(name)       # the human did this move, or the rest of it
                 # otherwise the arm had not begun it, or it must be done again
+                if "trajectory" in kwargs:
+                    raise                             # the whole step again: that plans a new path
             finally:
                 self._running.pop(me, None)
 

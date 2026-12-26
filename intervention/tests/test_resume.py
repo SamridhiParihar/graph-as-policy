@@ -98,13 +98,17 @@ class Rig:
             tool(name, fn, tags=("sim_step",))
         tool("robot.get_gripper", lambda: {"position": self.env._gripper_fraction})
         tool("robot.get_ee_pose", lambda: {"pose": POSE})
-        tool("robot.get_observation", lambda: self.looks.append(1) or {"cameras": [], "arms": [{"ee_pose": POSE}]})
+        tool("robot.get_observation", lambda: self.looks.append(1) or {"cameras": [], "arms": [{"ee_pose": POSE, "joint_state": {}}]})
         tool("geometry.filter_and_compute_obb", lambda points: {"obb": BOX})
-        tool("geometry.top_down_grasp_candidates", lambda obb: {"candidates": {"poses": [POSE]}})
+        tool("geometry.top_down_grasp_candidates", lambda obb, z_offset=0.0: {"candidates": {"poses": [POSE]}})
+        self._add_tools(tool)
         self.thread = threading.Thread(target=lambda: setattr(self, "result", execute(
             self.graph, SimpleNamespace(tool_registry=reg), checkpoints="off",
             trace_dir=self.trace, intervention=self.adapter)), daemon=True)
         self.thread.start()
+
+    def _add_tools(self, tool):
+        """For graphs that need more."""
 
     def send(self, command, choice=None):
         return self.bus.request(CONTROL, self.mk.make(CONTROL, command, {"choice": choice}), 2.0).data
@@ -414,7 +418,7 @@ def test_choosing_from_the_devices(make):
 
 def test_broken_policy_or_harness_still_hands_back(make):
     rig = make("next")
-    rig.switch._resume = SimpleNamespace(name="bad", choose=lambda choices: 1 / 0)
+    rig.switch._resume = SimpleNamespace(name="bad", thinks=False, choose=lambda choices: 1 / 0)
     rig.switch.set_choices(lambda: 1 / 0)
     rig.stop_at = {3: "during"}
     rig.run()

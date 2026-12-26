@@ -13,6 +13,10 @@ After you drove and handed back, ``--resume`` says where GaP goes on:
 ask = you choose from a list (default), next = with the move after the one you
 stopped (so finish that move yourself), restart = the same step from its beginning.
 With next and restart you are asked too if that looks wrong for what the gripper holds.
+vlm = a vision AI looks at the scene and suggests one of the choices, and you pick.
+Add ``--resume-auto`` and it goes on by itself; you are asked only if it has no
+answer, or if its choice looks wrong for what the gripper holds. The camera
+pictures go to the AI service that GaP's ``vlm`` tool is set up for.
 """
 from __future__ import annotations
 
@@ -28,7 +32,8 @@ from intervention.bus import DEFAULT_PORT, KINDS, make_bus
 from intervention.contracts.modes import Mode
 from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
-from intervention.resume import DEFAULT_POLICY, POLICIES
+from intervention.resume import DEFAULT_POLICY, POLICIES, AskVlm, ResumePolicy
+from intervention.resume.vlm import TIMEOUT_S
 from intervention.robot import HoldProbe, LiberoRobotAdapter
 from intervention.switch import SimpleSwitch
 from intervention.switch.simple import MOVE_FRESH_S
@@ -36,17 +41,41 @@ from intervention.teleop import WebTeleop
 from intervention.view import WebView
 
 
+def make_policy(args: argparse.Namespace) -> ResumePolicy:
+    if args.resume == AskVlm.name:
+        return AskVlm(automatic=args.resume_auto, timeout_s=args.vlm_timeout)
+    return POLICIES[args.resume]()
+
+
+def save_questions(log: list[dict[str, Any]], folder: Path) -> None:
+    """What the AI was asked, with the pictures it saw, and what it answered."""
+    from PIL import Image
+
+    folder.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for i, entry in enumerate(list(log), 1):
+        names = [f"{i}_picture{k}.png" for k in range(1, len(entry["pictures"]) + 1)]
+        for name, picture in zip(names, entry["pictures"]):
+            Image.fromarray(picture).save(folder / name)
+        entries.append({**entry, "pictures": names})
+    (folder / "questions.json").write_text(json.dumps(entries, indent=2))
+
+
 class Takeover:
     """All intervention parts for one run, plugged into one connector."""
 
     def __init__(self, connector: Any, args: argparse.Namespace) -> None:
         self.bus = make_bus("zmq", host=True, port=args.bus_port) if args.bus == "zmq" else make_bus(args.bus)
-        self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age, resume=POLICIES[args.resume]())
+        self.policy = make_policy(args)
+        self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age, resume=self.policy)
         robot = LiberoRobotAdapter(connector.env, self.switch)
         self.probe = HoldProbe(robot)
         self.switch.attach_robot(self.probe)
         connector.env = robot                       # the harness now moves through the gate
         self.harness = GaPAdapter(self.bus, self.switch)
+        if isinstance(self.policy, AskVlm):
+            self.policy.ask = self.harness.ask_vlm
+            self.harness.uses_vlm = True
         self.view: WebView | None = None
         addresses = []                              # may hold secret keys
         if args.bus == "zmq":
@@ -92,6 +121,7 @@ class Takeover:
         for panel in self.panels:
             panel.close()
         self.switch.close()
+        self.harness.close()
         self.bus.close()
 
 
@@ -147,6 +177,11 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             line += f"\n  driven by hand: {takeover.probe.drive_ticks} ticks"
         for c in takeover.switch.continued:
             line += f"\n  went on with: {c['label']} (chosen by: {c['who']})"
+            if s := c.get("suggestion"):
+                line += (f"\n    AI: {s['label'] or 'no suggestion'} ({s['reason']})" if not s["thinking"]
+                         else "\n    AI: had not answered yet")
+        if isinstance(takeover.policy, AskVlm) and takeover.policy.log:
+            save_questions(takeover.policy.log, trace_dir / "vlm")
         ages = sorted(takeover.switch.move_ages)
         if ages or takeover.switch.dropped_moves:
             line += f"\n  moves: {len(ages)} taken, {takeover.switch.dropped_moves} dropped as too old"
@@ -177,7 +212,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-move-age", type=float, default=MOVE_FRESH_S, metavar="S",
                     help="an older Move does not drive the arm, and it stops this long after the connection is lost")
     ap.add_argument("--resume", choices=list(POLICIES), default=DEFAULT_POLICY,
-                    help="where GaP goes on after you drove: ask you (default), next move, or restart the step")
+                    help="where GaP goes on after you drove: ask you (default), next move, restart the step, "
+                         "or let a vision AI suggest")
+    ap.add_argument("--resume-auto", action="store_true",
+                    help="with --resume vlm: the AI goes on by itself instead of only suggesting")
+    ap.add_argument("--vlm-timeout", type=float, default=TIMEOUT_S, metavar="S",
+                    help="with --resume vlm: seconds to wait for the AI's answer")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",
@@ -185,6 +225,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.no_takeover and (args.view != "none" or args.teleop != "none"):
         ap.error("--view and --teleop do not work with --no-takeover")
+    if args.resume_auto and args.resume != AskVlm.name:
+        ap.error("--resume-auto needs --resume vlm")
     return args
 
 

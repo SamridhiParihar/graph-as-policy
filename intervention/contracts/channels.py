@@ -23,7 +23,8 @@ MOVE = "MOVE"                             # data: see contracts/move.py, plus cl
 # ---- switch state: Switch -> teleop devices (stream, repeated all the time) --
 SWITCH_STATE = "switch_state"
 STATE = "STATE"                           # data: clock (the Switch's own), mode, driven, ready, gripper;
-                                          # in RESYNC also: choices, warning
+                                          # in RESYNC also: choices, warning, and suggestion
+                                          # (thinking, automatic, choice, reason) if the policy makes one
 
 # ---- status: Switch -> anyone (stream) --------------------------------------
 STATUS = "status"

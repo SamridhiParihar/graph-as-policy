@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from intervention.contracts.modes import Mode
-from intervention.contracts.resume import Choice
+from intervention.contracts.resume import Choice, Story
 
 
 class Switch(ABC):
@@ -34,8 +34,12 @@ class Switch(ABC):
     def set_choices(self, choices: Callable[[], Sequence[Choice]]) -> None:
         """Called at a hand-back after driving: where could the harness go on?"""
 
+    def set_story(self, story: Callable[[], Story]) -> None:
+        """Called at a hand-back, if the resume policy wants to know what the harness is doing."""
+
     def robot_state(self) -> dict[str, Any]:
-        """See RobotAdapter.get_state. {} = no robot."""
+        """See RobotAdapter.get_state. {} = no robot. Also `object_moved_m`: how far
+        the human carried an object before letting it go, 0 = did not."""
         return {}
 
     @abstractmethod

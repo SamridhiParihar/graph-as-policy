@@ -38,6 +38,7 @@ PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 body{margin:0;padding:12px;background:#111;color:#eee;font:16px system-ui,sans-serif}
 #mode{display:inline-block;padding:4px 12px;border-radius:6px;background:#555;font-weight:700}
 #mode.AUTO{background:#1b7f3b}#mode.PAUSED{background:#b45309}#mode.HUMAN{background:#1d4ed8}#mode.RESYNC{background:#7e22ce}
+#ai{height:5.6em;overflow:hidden;border:2px solid #7e22ce}#ai:disabled{opacity:.7}#choices #ai small{color:#ccc}
 #choices[hidden]{display:none}#choices button{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 14px}#choices small{display:block;color:#fbbf24;font-weight:400}
 #choices{max-width:560px}
 #node,#age{margin-left:12px}#age{color:#aaa}
@@ -113,9 +114,22 @@ async function post(path, body) {
 }
 // ---- after a hand-back: where to go on ----
 let listed = "";
+// The AI's box keeps its size, so the buttons below it stay where they are.
+function showSuggestion(list, pick) {
+  const box = $("ai"), s = state.suggestion;
+  if (!box || !s) return;
+  const c = list.find(c => c.id === s.choice);
+  box.disabled = !c;
+  box.onclick = c ? () => pick(c) : null;
+  box.textContent = s.thinking ? "AI is looking at the scene" + (s.automatic ? ", then it goes on by itself..." : ". You can already choose below...")
+    : c ? "AI suggests: " + c.label : "AI: no suggestion";
+  const why = document.createElement("small");
+  why.textContent = s.reason;
+  box.append(why);
+}
 function showChoices(open, pick) {
   const list = open ? state.choices || [] : [], now = JSON.stringify(list);
-  if (now === listed) return;                 // do not rebuild buttons under a finger
+  if (now === listed) return showSuggestion(list, pick);      // do not rebuild buttons under a finger
   listed = now;
   $("choices").hidden = !list.length;
   $("choices").replaceChildren(...list.map(c => {
@@ -129,6 +143,12 @@ function showChoices(open, pick) {
     b.onclick = () => pick(c);
     return b;
   }));
+  if (list.length && state.suggestion) {
+    const box = document.createElement("button");
+    box.id = "ai";
+    $("choices").prepend(box);
+    showSuggestion(list, pick);
+  }
 }
 function show() {
   showChoices(state.mode === "RESYNC", c => command("CONTINUE", c.id));

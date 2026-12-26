@@ -14,6 +14,8 @@
   gets ``StepOutdated`` at its next move, which says where to go on.
 - The ResumePolicy picks that place. If it asks the human, or its pick has a
   warning, the mode is RESYNC: the arm is held still until CONTINUE says where.
+- A policy that needs time to think does so in its own thread, in RESYNC. The
+  human can choose, pause or drive meanwhile: then its answer is ignored.
 - Commands arrive on the "control" channel (PAUSE, RESUME, TAKEOVER, HANDBACK, CONTINUE)
   and are answered with an ACK; every mode change is announced on "status".
 """
@@ -36,7 +38,7 @@ from intervention.contracts.messages import Message, MessageMaker
 from intervention.contracts.modes import Mode
 from intervention.contracts.move import Move
 from intervention.contracts.restart import StepOutdated
-from intervention.contracts.resume import BASIC_CHOICES, SAME_STEP, Choice
+from intervention.contracts.resume import BASIC_CHOICES, SAME_STEP, Choice, Scene, Situation, Story
 from intervention.resume import ResumePolicy, RestartStep
 from intervention.robot.base import RobotAdapter
 from intervention.switch.base import Switch
@@ -44,6 +46,9 @@ from intervention.switch.base import Switch
 MOVE_FRESH_S = 0.3            # a Move older than this no longer drives the arm
 STATE_HUMAN_S = 0.05          # how often the state goes out while the human drives
 STATE_S = 0.25                # ... and otherwise
+NEW_PICTURE_S = 1.5           # how long to wait for a picture taken after the hand-back
+GRIPPED_TICKS = 10            # closing fingers look like holding something for a moment
+MOVED_M = 0.02                # put down less far away than this: still in its place
 TICKING = (Mode.PAUSED, Mode.HUMAN, Mode.RESYNC)
 
 
@@ -75,6 +80,13 @@ class SimpleSwitch(Switch):
         self._find_choices: Callable[[], Sequence[Choice]] = lambda: BASIC_CHOICES
         self._choices: tuple[Choice, ...] = ()         # what the human can pick from, in RESYNC
         self._warning = ""
+        self._deciding = threading.RLock()             # one command, or automatic choice, at a time
+        self._tell_story: Callable[[], Story] = Story
+        self._before = Scene()                         # the scene when the human began to drive
+        self._gripped: list[Any] = [0, None, None]     # ticks, where the hand was first and last while gripping
+        self._object_moved_m = 0.0
+        self._question = 0                             # goes up when an answer would come too late
+        self._suggestion: dict[str, Any] | None = None     # shown next to the choices
         self._go_on = SAME_STEP                        # where to go on after the last hand-back
         self.continued: list[dict[str, Any]] = []      # every choice so far, for the run's summary
         self._step = threading.local()         # .began = hand-backs so far when the step began
@@ -115,8 +127,12 @@ class SimpleSwitch(Switch):
             if old is not mode and Mode.HUMAN in (old, mode):
                 self._move, self._gripper = Move(), None     # nothing left over from before
             self._mode = mode
+            if mode is not Mode.RESYNC:
+                self._question += 1            # an answer from now on comes too late
             if mode is Mode.AUTO:
                 self.driven = False
+                self._before = Scene()
+                self._gripped, self._object_moved_m = [0, None, None], 0.0
                 self._auto.set()
             else:
                 self._auto.clear()
@@ -140,8 +156,11 @@ class SimpleSwitch(Switch):
     def set_choices(self, choices: Callable[[], Sequence[Choice]]) -> None:
         self._find_choices = choices
 
+    def set_story(self, story: Callable[[], Story]) -> None:
+        self._tell_story = story
+
     def robot_state(self) -> dict[str, Any]:
-        return {} if self._robot is None else self._robot.get_state()
+        return {} if self._robot is None else {**self._robot.get_state(), "object_moved_m": self._object_moved_m}
 
     # ---- extras ------------------------------------------------------------
     def attach_robot(self, robot: RobotAdapter) -> None:
@@ -156,6 +175,7 @@ class SimpleSwitch(Switch):
 
     def close(self) -> None:
         with self._cv:
+            self._question += 1
             self._running = False
             self._mode = Mode.AUTO  # never leave a harness thread stuck on shutdown
             self._cv.notify_all()
@@ -170,6 +190,8 @@ class SimpleSwitch(Switch):
                  "ready": self.ready, "gripper": self.robot_state().get("gripper_fraction")}
         if state["mode"] == Mode.RESYNC.value:
             state |= {"choices": [c.to_dict() for c in self._choices], "warning": self._warning}
+            if self._suggestion is not None:
+                state["suggestion"] = self._suggestion
         return state
 
     # ---- internals ---------------------------------------------------------
@@ -194,6 +216,10 @@ class SimpleSwitch(Switch):
 
     def _command(self, command: str, reason: str, choice: Any = None) -> str:
         """Do a command. Returns why not, or "" if done."""
+        with self._deciding:
+            return self._do(command, reason, choice)
+
+    def _do(self, command: str, reason: str, choice: Any) -> str:
         mode = self._mode
         if command == PAUSE:                       # from HUMAN too: take the hands off
             self.set_mode(Mode.PAUSED, reason)
@@ -235,6 +261,14 @@ class SimpleSwitch(Switch):
         except Exception as exc:  # noqa: BLE001 - a hand-back must always work
             print(f"[intervention.switch] only the basic choices: {exc!r}", flush=True)
             choices = BASIC_CHOICES
+        if self._resume.thinks:
+            self._question += 1
+            self._choices, self._warning = choices, ""
+            self._suggestion = {"thinking": True, "automatic": self._resume.automatic, "choice": "", "reason": ""}
+            args = (self._question, choices, self._before, reason)
+            self.set_mode(Mode.RESYNC, reason)
+            threading.Thread(target=self._think, args=args, name="switch-think", daemon=True).start()
+            return
         try:
             choice = self._resume.choose(choices)
         except Exception as exc:  # noqa: BLE001
@@ -247,10 +281,48 @@ class SimpleSwitch(Switch):
         self._warning = "" if choice is None else f"{choice.label}: {choice.warning}"
         self.set_mode(Mode.RESYNC, reason)
 
+    def _think(self, question: int, choices: tuple[Choice, ...], before: Scene, reason: str) -> None:
+        """Get the policy's suggestion. Follow it only if it may choose by itself."""
+        choice, why = None, ""
+        try:
+            now = Scene(self._new_images(), self.robot_state())
+            found = self._resume.suggest(choices, Situation(self._tell_story(), before, now))
+            choice, why = next((c for c in choices if c.id == found.choice), None), found.reason
+        except Exception as exc:  # noqa: BLE001 - the human can always choose
+            print(f"[intervention.switch] the resume policy failed, asking the human: {exc!r}", flush=True)
+            why = "something went wrong, see the log"
+        with self._deciding:
+            if question != self._question or self._mode is not Mode.RESYNC:
+                return                                 # the human was faster
+            self._suggestion = {"thinking": False, "automatic": self._resume.automatic,
+                                "choice": "" if choice is None else choice.id, "reason": why}
+            if choice is None:
+                return
+            if choice.warning:
+                self._warning = f"{choice.label}: {choice.warning}"
+            elif self._resume.automatic:
+                self._continue_at(choice, self._resume.name, reason)
+
+    def _new_images(self) -> dict[str, Any]:
+        """The first pictures taken from now on, or the newest ones if none come."""
+        if self._robot is None:
+            return {}
+        old, end = self._robot.get_images(), time.monotonic() + NEW_PICTURE_S
+        while time.monotonic() < end and self._running:
+            images = self._robot.get_images()
+            if images and images is not old:
+                return images
+            time.sleep(0.02)
+        return self._robot.get_images()
+
     def _continue_at(self, choice: Choice, who: str, reason: str) -> None:
         self._go_on = choice.id
         self._handbacks += 1
-        self.continued.append({"choice": choice.id, "label": choice.label, "who": who})
+        entry = {"choice": choice.id, "label": choice.label, "who": who}
+        if self._suggestion is not None:
+            entry["suggestion"] = {**self._suggestion, "label": next(
+                (c.label for c in self._choices if c.id == self._suggestion["choice"]), "")}
+        self.continued.append(entry)
         if self._bus is not None:
             self._bus.publish(STATUS, self._mk.make(STATUS, CONTINUED, {"choice": choice.to_dict(), "who": who}))
         self.set_mode(Mode.AUTO, reason)
@@ -281,6 +353,8 @@ class SimpleSwitch(Switch):
     def _tick(self) -> None:
         """One hold or drive tick, then rest until the next one is due (or mode changes)."""
         t0 = time.perf_counter()
+        if self._resume.thinks and not self.driven:
+            self._remember_scene()
         mode, move = self._next_move()
         try:
             if move is None:
@@ -298,6 +372,12 @@ class SimpleSwitch(Switch):
                 self._hold_error = repr(exc)
                 print(f"[intervention.switch] {'hold' if move is None else 'drive'} failed: {exc!r}")
         finally:
+            try:
+                self._watch_object()
+            except Exception as exc:  # noqa: BLE001 - only for a warning
+                if repr(exc) != self._hold_error:
+                    self._hold_error = repr(exc)
+                    print(f"[intervention.switch] cannot watch the object: {exc!r}", flush=True)
             with self._cv:
                 self._driving = False
                 self._cv.notify_all()
@@ -305,6 +385,31 @@ class SimpleSwitch(Switch):
         if rest > 0:
             with self._cv:
                 self._cv.wait_for(lambda: self._mode is not mode or not self._running, timeout=rest)
+
+    def _watch_object(self) -> None:
+        """Did the human carry something and let it go at another place?"""
+        state = self._robot.get_state()
+        ticks, first, last = self._gripped
+        if state.get("holding") and state.get("hand") is not None:
+            ticks += 1
+            if ticks >= GRIPPED_TICKS or not self.driven or first is not None:
+                first, last = first or state["hand"], state["hand"]
+            self._gripped = [ticks, first, last]
+            return
+        if first is not None:
+            way = math.dist(first, last)
+            if way > MOVED_M:
+                self._object_moved_m = max(self._object_moved_m, way)
+        self._gripped = [0, None, None]
+
+    def _remember_scene(self) -> None:
+        """Called until the human drives. Asking for pictures also makes the robot draw them."""
+        try:
+            self._before = Scene(self._robot.get_images() or self._before.images, self._robot.get_state())
+        except Exception as exc:  # noqa: BLE001 - only for the policy: never stop holding the arm
+            if repr(exc) != self._hold_error:
+                self._hold_error = repr(exc)
+                print(f"[intervention.switch] scene not kept: {exc!r}", flush=True)
 
     def _next_move(self) -> tuple[Mode, Move | None]:
         """What the next tick must do. None = hold still."""

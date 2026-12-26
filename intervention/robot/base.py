@@ -24,6 +24,7 @@ class RobotAdapter(ABC):
     def get_state(self) -> dict[str, Any]:
         """Current joints + gripper (for hold, hand-back, recorder).
         `holding`: is something between the fingers? None = cannot tell.
+        `hand`: where the hand is, [x, y, z] in m, z up. None = not known.
         `sim_step`: goes up whenever the harness moves the arm."""
 
     def get_images(self) -> dict[str, Any]:

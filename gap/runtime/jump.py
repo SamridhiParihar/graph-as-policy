@@ -167,7 +167,7 @@ def possible_targets(executor: Any) -> list[dict[str, Any]]:
                 name, sg.nodes, sg.edges, sg.conditional_edges, sg.outputs, have, calculates,
             ) is not None:
                 add(f"{top}.{name}", f"{node.ref}.{name}", sg.nodes[name], name == inner[0])
-    return found
+    return sorted(found, key=lambda place: place["end"])      # in a loop the end is not the farthest node
 
 
 def _inputs_come_later(executor: Any, tops: list[str], makers: list[str]) -> bool:

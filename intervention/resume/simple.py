@@ -30,7 +30,3 @@ class AskHuman(ResumePolicy):
 
     def choose(self, choices: Sequence[Choice]) -> Choice | None:
         return None
-
-
-POLICIES = {p.name: p for p in (NextMove, RestartStep, AskHuman)}
-DEFAULT_POLICY = AskHuman.name

@@ -149,12 +149,14 @@ class LiberoRobotAdapter(RobotAdapter):
         obs = getattr(env, "_current_obs", None)
         joints = obs.get("robot0_joint_pos") if isinstance(obs, dict) else None
         fingers = obs.get("robot0_gripper_qpos") if isinstance(obs, dict) else None
+        hand = getattr(env, "gripper_link_wxyz_xyz", None)
         opened = float(getattr(env, "_gripper_fraction", 1.0))
         holding = None if fingers is None else opened < 0.5 and float(np.abs(fingers).sum()) > EMPTY_GAP_M
         return {
             "joints": None if joints is None else [float(j) for j in joints],
             "gripper_fraction": opened,
             "holding": holding,
+            "hand": None if hand is None else [float(v) for v in hand[4:7]],
             "sim_step": int(getattr(env, "_sim_step_count", 0)),
         }
 

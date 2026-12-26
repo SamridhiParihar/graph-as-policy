@@ -27,6 +27,16 @@ KEYS = {"p": PAUSE, "t": TAKEOVER, "h": HANDBACK, "r": RESUME}
 CHOICE_KEYS = "123456789abcdefgijklmnoqsuvwxyz"      # without p, t, h, r
 
 
+def _in_words(suggestion: dict[str, Any], choices: list[dict[str, Any]]) -> str:
+    if suggestion["thinking"]:
+        return "AI: looking at the scene" + (", then it goes on by itself ..." if suggestion["automatic"]
+                                             else ". You can already choose ...")
+    for key, c in zip(CHOICE_KEYS, choices):
+        if c["id"] == suggestion["choice"]:
+            return f"AI suggests {key} = {c['label']}: {suggestion['reason']}"
+    return f"AI: no suggestion ({suggestion['reason']}). Please choose."
+
+
 class TerminalPanel(ControlPanel):
     def __init__(self, bus: Bus, tty_path: str = "/dev/tty", ack_timeout_s: float = 2.0) -> None:
         self._bus = bus
@@ -35,6 +45,7 @@ class TerminalPanel(ControlPanel):
         self._status: dict[str, Any] = {"mode": "AUTO", "node": "-", "failed": "", "note": ""}
         self._lock = threading.Lock()
         self._choices: list[dict[str, Any]] = []       # the ones on the screen now
+        self._suggestion: dict[str, Any] = {}          # the one on the screen now
         self._fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)   # OSError if there is no terminal
         self._saved = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)             # keys arrive without Enter; Ctrl+C still works
@@ -105,8 +116,17 @@ class TerminalPanel(ControlPanel):
 
     def _on_state(self, msg: Message) -> None:
         choices = msg.data.get("choices", []) if msg.type == STATE else []
-        if choices == self._choices:
-            return
+        suggestion = msg.data.get("suggestion") or {}
+        if choices != self._choices:
+            self._show_choices(choices, msg)
+        if suggestion != self._suggestion:
+            self._suggestion = suggestion
+            if suggestion:
+                self.tell(_in_words(suggestion, choices))
+                if msg.data.get("warning"):
+                    self.tell(f"⚠️  {msg.data['warning']}")
+
+    def _show_choices(self, choices: list[dict[str, Any]], msg: Message) -> None:
         self._choices = choices
         if choices:
             lines = ["where should the harness go on? The arm holds still."]
