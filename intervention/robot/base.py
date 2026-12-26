@@ -9,6 +9,7 @@ One lock around every env call (GaP runs nodes in parallel threads).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 from intervention.contracts.move import Move
@@ -35,6 +36,19 @@ class RobotAdapter(ABC):
         is watching", so the robot may draw extra pictures in its own thread
         for a moment. Same dict object as last time = no new picture since.
         {} = no up-to-date picture. Read-only for the caller."""
+        return {}
+
+    def watch_steps(self, listener: Callable[[dict[str, Any]], None] | None) -> None:
+        """Call `listener` right after every robot step, in the thread that made it: it must be quick.
+
+        A step = {`t`: time.time(), `mode`: who made it (AUTO = the harness), `human_move`: the
+        human's Move as [right, away, up, turn, gripper], gripper NaN = leave it, None = no human
+        move, ...}. All other names are up to the robot: numbers, text or small arrays that never
+        change afterwards. `picture_file`, if the robot saves pictures by itself: that file, may be
+        added a moment later. None = stop. Nobody listening must cost nothing."""
+
+    def about(self) -> dict[str, Any]:
+        """Facts that explain the steps. `steps_per_s`: how many make one second of robot time."""
         return {}
 
     @abstractmethod

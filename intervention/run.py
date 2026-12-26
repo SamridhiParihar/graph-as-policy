@@ -17,6 +17,9 @@ vlm = a vision AI looks at the scene and suggests one of the choices, and you pi
 Add ``--resume-auto`` and it goes on by itself; you are asked only if it has no
 answer, or if its choice looks wrong for what the gripper holds. The camera
 pictures go to the AI service that GaP's ``vlm`` tool is set up for.
+
+Each takeover is saved in <out_prefix>_seed<N>/takeovers/ (``--no-record``: not). Look at
+one again with ``python -m intervention.recorder.replay <that folder>``.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ from intervention.bus import DEFAULT_PORT, KINDS, make_bus
 from intervention.contracts.modes import Mode
 from intervention.harness import GaPAdapter
 from intervention.panel import ScriptedPanel, TerminalPanel
+from intervention.recorder import FolderWriter, Recorder, save_questions
 from intervention.resume import DEFAULT_POLICY, POLICIES, AskVlm, ResumePolicy
 from intervention.resume.vlm import TIMEOUT_S
 from intervention.robot import HoldProbe, LiberoRobotAdapter
@@ -47,24 +51,10 @@ def make_policy(args: argparse.Namespace) -> ResumePolicy:
     return POLICIES[args.resume]()
 
 
-def save_questions(log: list[dict[str, Any]], folder: Path) -> None:
-    """What the AI was asked, with the pictures it saw, and what it answered."""
-    from PIL import Image
-
-    folder.mkdir(parents=True, exist_ok=True)
-    entries = []
-    for i, entry in enumerate(list(log), 1):
-        names = [f"{i}_picture{k}.png" for k in range(1, len(entry["pictures"]) + 1)]
-        for name, picture in zip(names, entry["pictures"]):
-            Image.fromarray(picture).save(folder / name)
-        entries.append({**entry, "pictures": names})
-    (folder / "questions.json").write_text(json.dumps(entries, indent=2))
-
-
 class Takeover:
     """All intervention parts for one run, plugged into one connector."""
 
-    def __init__(self, connector: Any, args: argparse.Namespace) -> None:
+    def __init__(self, connector: Any, args: argparse.Namespace, seed: int, trace_dir: Path) -> None:
         self.bus = make_bus("zmq", host=True, port=args.bus_port) if args.bus == "zmq" else make_bus(args.bus)
         self.policy = make_policy(args)
         self.switch = SimpleSwitch(self.bus, move_fresh_s=args.max_move_age, resume=self.policy)
@@ -76,6 +66,12 @@ class Takeover:
         if isinstance(self.policy, AskVlm):
             self.policy.ask = self.harness.ask_vlm
             self.harness.uses_vlm = True
+        self.recorder: Recorder | None = None
+        if args.record:
+            run = {"graph": str(Path(args.graph).resolve()), "task": args.task, "seed": seed,
+                   "started": time.time(), "resume": self.policy.name, "resume_auto": args.resume_auto}
+            self.recorder = Recorder(self.bus, robot, FolderWriter(trace_dir / "takeovers"), run=run,
+                                     story=self.harness.story, questions=lambda: getattr(self.policy, "log", []))
         self.view: WebView | None = None
         addresses = []                              # may hold secret keys
         if args.bus == "zmq":
@@ -122,6 +118,8 @@ class Takeover:
             panel.close()
         self.switch.close()
         self.harness.close()
+        if self.recorder is not None:
+            self.recorder.close()
         self.bus.close()
 
 
@@ -129,6 +127,14 @@ def _outcome(result: Any, metric: Any) -> str:
     reward = f"{metric[1]:.1f}" if metric else "?"
     graph_ok = "graph OK" if result.success else f"graph FAIL ({result.exit_status}: {result.error})"
     return f"reward {reward} | {graph_ok}"
+
+
+def _facts(result: Any, metric: Any) -> dict[str, Any]:
+    """How the run ended, for the saved takeovers."""
+    return {"reward": metric[1] if metric else None, "task_completed": metric[0] if metric else None,
+            "graph_ok": result.success, "exit_status": result.exit_status,
+            "error": str(result.error) if result.error else None, "duration_s": result.duration_s,
+            "checkpoints": [c.to_dict() for c in result.checkpoint_results]}
 
 
 def run_one(args: argparse.Namespace, seed: int) -> str:
@@ -143,7 +149,7 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
     t0 = time.time()
     try:
         if not args.no_takeover:
-            takeover = Takeover(connector, args)
+            takeover = Takeover(connector, args, seed, trace_dir)
             signal.signal(signal.SIGINT, takeover.interrupt)
         connector.reset()                           # applies the seed, starts the video
         result = execute(args.graph, connector, trace_dir=trace_dir,
@@ -152,6 +158,8 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             metric = connector.check_success()
         except Exception as exc:  # noqa: BLE001
             print(f"check_success failed: {exc!r}", flush=True)
+        if takeover is not None and takeover.recorder is not None:
+            takeover.recorder.finish(_facts(result, metric))
         if takeover is not None:                    # the video can take longer than half a minute
             takeover.tell(f"finished: {_outcome(result, metric)}. Saving the video, please wait ...")
     finally:
@@ -180,7 +188,9 @@ def run_one(args: argparse.Namespace, seed: int) -> str:
             if s := c.get("suggestion"):
                 line += (f"\n    AI: {s['label'] or 'no suggestion'} ({s['reason']})" if not s["thinking"]
                          else "\n    AI: had not answered yet")
-        if isinstance(takeover.policy, AskVlm) and takeover.policy.log:
+        if takeover.recorder is not None:
+            line += "".join(f"\n  {text}" for text in takeover.recorder.summary())
+        elif isinstance(takeover.policy, AskVlm) and takeover.policy.log:
             save_questions(takeover.policy.log, trace_dir / "vlm")
         ages = sorted(takeover.switch.move_ages)
         if ages or takeover.switch.dropped_moves:
@@ -218,6 +228,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="with --resume vlm: the AI goes on by itself instead of only suggesting")
     ap.add_argument("--vlm-timeout", type=float, default=TIMEOUT_S, metavar="S",
                     help="with --resume vlm: seconds to wait for the AI's answer")
+    ap.add_argument("--no-record", dest="record", action="store_false", help="do not save the takeovers")
     ap.add_argument("--pause-at-node", metavar="TEXT",
                     help="pause by itself when a node whose id contains TEXT starts")
     ap.add_argument("--pause-for", type=float, default=10.0, metavar="S",

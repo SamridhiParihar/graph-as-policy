@@ -82,7 +82,7 @@ class AskVlm(ResumePolicy):
 
     def suggest(self, choices: Sequence[Choice], situation: Situation) -> Suggestion:
         prompt, pictures = make_question(choices, situation)
-        entry: dict[str, Any] = {"prompt": prompt, "pictures": pictures, "answer": None}
+        entry: dict[str, Any] = {"t": time.time(), "prompt": prompt, "pictures": pictures, "answer": None}
         self.log.append(entry)
         t0 = time.monotonic()
         try:

@@ -261,9 +261,9 @@ class SimpleSwitch(Switch):
         except Exception as exc:  # noqa: BLE001 - a hand-back must always work
             print(f"[intervention.switch] only the basic choices: {exc!r}", flush=True)
             choices = BASIC_CHOICES
+        self._choices, self._warning = choices, ""
         if self._resume.thinks:
             self._question += 1
-            self._choices, self._warning = choices, ""
             self._suggestion = {"thinking": True, "automatic": self._resume.automatic, "choice": "", "reason": ""}
             args = (self._question, choices, self._before, reason)
             self.set_mode(Mode.RESYNC, reason)
@@ -277,7 +277,6 @@ class SimpleSwitch(Switch):
         if choice is not None and not choice.warning:
             self._continue_at(choice, self._resume.name, reason)
             return
-        self._choices = choices
         self._warning = "" if choice is None else f"{choice.label}: {choice.warning}"
         self.set_mode(Mode.RESYNC, reason)
 
@@ -324,7 +323,9 @@ class SimpleSwitch(Switch):
                 (c.label for c in self._choices if c.id == self._suggestion["choice"]), "")}
         self.continued.append(entry)
         if self._bus is not None:
-            self._bus.publish(STATUS, self._mk.make(STATUS, CONTINUED, {"choice": choice.to_dict(), "who": who}))
+            self._bus.publish(STATUS, self._mk.make(STATUS, CONTINUED, {
+                "choice": choice.to_dict(), "who": who, "choices": [c.to_dict() for c in self._choices],
+                "suggestion": entry.get("suggestion"), "robot": self.robot_state()}))
         self.set_mode(Mode.AUTO, reason)
 
     def _on_teleop(self, msg: Message) -> None:

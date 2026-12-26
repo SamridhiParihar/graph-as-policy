@@ -15,6 +15,8 @@ Plug-in (no GaP change):  ``conn.env = LiberoRobotAdapter(conn.env, switch)``
 - Human driving uses the same ticks: it moves a goal for the hand, and steers
   the joints towards it. After a hand-back, a call that waited here raises
   ``StepOutdated`` instead of finishing its old move.
+- ``watch_steps`` reports every raw sim step (harness, held or driven) with the
+  simulator's full state, so any moment can be drawn again later, see ``redraw``.
 - Every other attribute read/write/delete goes to the wrapped env, and
   ``hasattr`` answers stay the same (a method is only gated if the env has it).
 """
@@ -22,8 +24,10 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -48,7 +52,7 @@ GATED_METHODS = (
 
 _OWN = ("_ia_env", "_ia_switch", "_ia_lock", "_ia_hold_ticks", "_ia_hold_target",
         "_ia_watched_step", "_ia_images", "_ia_drawn_at", "_ia_watched_until", "_ia_draw_error",
-        "_ia_drive_goal", "_ia_sag")
+        "_ia_drive_goal", "_ia_sag", "_ia_listener", "_ia_step", "_ia_ticking", "_ia_listen_error")
 
 DRAW_EVERY_S = 0.2            # pictures while the harness drives: few, as each one costs it time
 DRAW_EVERY_PAUSED_S = 0.1     # pictures while it waits anyway
@@ -94,6 +98,10 @@ class LiberoRobotAdapter(RobotAdapter):
         object.__setattr__(self, "_ia_draw_error", None)
         object.__setattr__(self, "_ia_drive_goal", None)      # (position, rotation) of the hand while driving
         object.__setattr__(self, "_ia_sag", 0.0)     # how far the joints hang below the ones we hold, from a load
+        object.__setattr__(self, "_ia_listener", None)       # gets every step, see watch_steps
+        object.__setattr__(self, "_ia_step", None)           # the last one it got
+        object.__setattr__(self, "_ia_ticking", None)        # (mode, human's Move or None) during our own ticks
+        object.__setattr__(self, "_ia_listen_error", None)
         handle = getattr(env, "handle", None)
         if handle is not None:
             object.__setattr__(self, "_ia_watched_step", self._watch_steps(handle.step))
@@ -177,6 +185,8 @@ class LiberoRobotAdapter(RobotAdapter):
                 if repr(exc) != self._ia_draw_error:     # same error every step: print once
                     self._ia_draw_error = repr(exc)
                     print(f"[intervention.robot] no live picture: {exc!r}", flush=True)
+            if self._ia_listener is not None:
+                self._report_step(args[0] if args else None, result[0])
             return result
         return stepped
 
@@ -201,6 +211,64 @@ class LiberoRobotAdapter(RobotAdapter):
             }
             self._ia_drawn_at = now
 
+    # ---- every step, for a listener --------------------------------------------------
+    def watch_steps(self, listener: Callable[[dict[str, Any]], None] | None) -> None:
+        env = self._ia_env
+        save_picture = getattr(env, "_record_frame", None)
+        if listener is not None and callable(save_picture) and not hasattr(save_picture, "_ia_named"):
+            @functools.wraps(save_picture)
+            def named(*args, **kwargs):
+                before = getattr(env, "_frames_seq", None)
+                result = save_picture(*args, **kwargs)
+                step, folder = self._ia_step, getattr(env, "_frames_dir", None)
+                if step is not None and folder is not None and env._frames_seq != before:
+                    step["picture_file"] = os.path.join(folder, f"frame_{before:06d}.png")
+                return result
+            named._ia_named = True
+            env._record_frame = named
+        self._ia_step = None
+        self._ia_listener = listener
+
+    def about(self) -> dict[str, Any]:
+        env = self._ia_env
+        try:
+            joints = [str(name) for name in env.handle.env.sim.model.joint_names]
+        except AttributeError:
+            joints = []
+        return {"steps_per_s": float(getattr(env, "_control_freq", 20)),
+                "cameras": list(getattr(env, "camera_names", [])),
+                "sim_joints": joints}                  # in the order of sim_qpos (free objects have 7 numbers each)
+
+    def _report_step(self, action: Any, obs: dict[str, Any]) -> None:
+        """Runs in the harness thread after every sim step: only small copies, no pictures."""
+        try:
+            env = self._ia_env
+            data = env.handle.env.sim.data
+            mode, move = self._ia_ticking or (Mode.AUTO, None)
+            step = {
+                "t": time.time(),
+                "mode": mode.value,
+                "human_move": None if move is None else (
+                    move.right, move.away, move.up, move.turn,
+                    math.nan if move.gripper is None else move.gripper),
+                "action": np.array(action, dtype=np.float64),      # what the controller got, see `controller`
+                "controller": env._ctrl_mode,
+                "joints": np.array(data.qpos[env._panda_joint_qpos_addrs]),
+                "fingers": None if obs.get("robot0_gripper_qpos") is None else np.array(obs["robot0_gripper_qpos"]),
+                "gripper_fraction": float(env._gripper_fraction),  # asked for: 0 = close, 1 = open
+                "hand": np.array(data.xpos[env.gripper_link_idx]),
+                "hand_wxyz": np.array(data.xquat[env.gripper_link_idx]),
+                "sim_step": env._sim_step_count,
+                "sim_qpos": np.array(data.qpos),
+                "sim_qvel": np.array(data.qvel),
+            }
+            self._ia_step = step
+            self._ia_listener(step)
+        except Exception as exc:  # noqa: BLE001 - recording must never hurt the run
+            if repr(exc) != self._ia_listen_error:       # same error every step: print once
+                self._ia_listen_error = repr(exc)
+                print(f"[intervention.robot] step not reported: {exc!r}", flush=True)
+
     def hold(self) -> bool:
         """One 'stay here' tick: steer back to the joints the pause began with.
 
@@ -214,7 +282,7 @@ class LiberoRobotAdapter(RobotAdapter):
             if move.gripper is not None:
                 self._ia_env._set_gripper(move.gripper)
             return self._joints_to_drive(now, move) if move.moving else self._joints_to_hold(now)
-        return self._tick(joints)
+        return self._tick(joints, move)
 
     def _joints_to_hold(self, now: np.ndarray) -> np.ndarray:
         if self._ia_hold_target[0] is None:
@@ -264,7 +332,7 @@ class LiberoRobotAdapter(RobotAdapter):
         up = np.array([0.0, 0.0, 1.0])
         return np.column_stack([right, np.cross(up, right), up])
 
-    def _tick(self, joints_for) -> bool:
+    def _tick(self, joints_for, move: Move | None = None) -> bool:
         """One sim step towards the joints that `joints_for(joints now)` asks for.
 
         Pause and driving time must not use up the episode step budget: the
@@ -278,6 +346,8 @@ class LiberoRobotAdapter(RobotAdapter):
             timestep = getattr(inner, "timestep", None)
             mode = env._ctrl_mode
             env._use_controller("joint")
+            now = self._ia_switch.mode
+            self._ia_ticking = (Mode.PAUSED if now is Mode.AUTO else now, move)     # AUTO: released just now
             try:
                 data = inner.sim.data
                 joints = np.array(data.qpos[env._panda_joint_qpos_addrs], dtype=np.float64)
@@ -292,6 +362,7 @@ class LiberoRobotAdapter(RobotAdapter):
                     data.xquat[env.gripper_link_idx], data.xpos[env.gripper_link_idx],
                 ])
             finally:
+                self._ia_ticking = None
                 env._use_controller(mode)       # a policy may be using the other controller
                 if timestep is not None:
                     inner.timestep = timestep
@@ -317,3 +388,17 @@ class LiberoRobotAdapter(RobotAdapter):
 
     def __repr__(self) -> str:
         return f"LiberoRobotAdapter({self._ia_env!r})"
+
+
+def redraw(env: Any, qpos: Any, qvel: Any, camera: str) -> np.ndarray:
+    """Put GaP's LIBERO env into a state kept by ``watch_steps`` and draw it. Top row first.
+
+    The env must be built for the same task and seed: only positions are kept, not shapes."""
+    sim = env.handle.env.sim
+    if len(qpos) != len(sim.data.qpos):
+        raise ValueError(f"this scene has {len(sim.data.qpos)} joint numbers, the saved one {len(qpos)}: "
+                         "is it the same task and seed?")
+    sim.data.qpos[:] = qpos
+    sim.data.qvel[:] = qvel
+    sim.forward()
+    return sim.render(camera_name=camera, width=env._render_width, height=env._render_height, depth=False)[::-1]

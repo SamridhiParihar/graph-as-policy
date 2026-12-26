@@ -36,4 +36,5 @@ NODE_FINISHED = "NODE_FINISHED"           # data: node_id, success, error (both 
 NODE_RESTARTED = "NODE_RESTARTED"         # data: node_id (starts again after a hand-back)
 
 # ---- status: Switch -> anyone, after a hand-back ----------------------------
-CONTINUED = "CONTINUED"                   # data: choice (see contracts/resume.py), who
+CONTINUED = "CONTINUED"                   # data: choice (see contracts/resume.py), who, choices: all there were,
+                                          # suggestion: as in STATE or None, robot: its state just then
